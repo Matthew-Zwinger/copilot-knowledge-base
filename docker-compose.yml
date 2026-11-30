@@ -1,0 +1,44 @@
+name: copilot-kb
+
+services:
+  db:
+    image: postgres:16
+    container_name: copilot-kb-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: copilot_kb
+      POSTGRES_USER: kb
+      POSTGRES_PASSWORD: ${KB_DB_PASSWORD:?set KB_DB_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:${KB_DB_PORT:-5433}:5432"
+    volumes:
+      - copilot-kb-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kb -d copilot_kb"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build: .
+    image: copilot-kb-api:latest
+    container_name: copilot-kb-api
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      KB_DATABASE_URL: postgresql://kb:${KB_DB_PASSWORD}@db:5432/copilot_kb
+      KB_PATH_MAP: ${KB_HOST_ROOT:?set KB_HOST_ROOT in .env}=/host/root
+      KB_RETENTION_DAYS: ${KB_RETENTION_DAYS:-180}
+    ports:
+      - "127.0.0.1:${KB_API_PORT:-8765}:8765"
+    volumes:
+      - ${KB_HOST_ROOT}:/host/root:ro
+      - copilot-kb-spool:/data/spool
+
+volumes:
+  copilot-kb-data:
+    name: copilot-kb-data
+  copilot-kb-spool:
+    name: copilot-kb-spool

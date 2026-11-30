@@ -1,0 +1,42 @@
+[project]
+name = "kb"
+version = "0.1.0"
+description = "Persistent local knowledge base for Copilot CLI sessions (Postgres + MCP + hooks)"
+readme = "README.md"
+authors = [
+    { name = "Matthew-Zwinger", email = "ZWINMAT@chrobinson.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "mcp[cli]>=2.3.0",
+    "psycopg[binary,pool]>=3.3.9",
+    "starlette>=1.10.0",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+kb = "kb:main"
+
+[[tool.uv.index]]
+url = "https://artifactory.chrobinson.com/artifactory/api/pypi/pypi/simple"
+default = true
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [{ "type": "http", "url": "http://127.0.0.1:8765/hook/sessionStart", "timeout": 3 }],
+    "userPromptSubmitted": [{ "type": "http", "url": "http://127.0.0.1:8765/hook/userPromptSubmitted", "timeout": 3 }],
+    "postToolUse": [{ "type": "http", "url": "http://127.0.0.1:8765/hook/postToolUse", "timeout": 3 }],
+    "postToolUseFailure": [{ "type": "http", "url": "http://127.0.0.1:8765/hook/postToolUseFailure", "timeout": 3 }],
+    "sessionEnd": [{ "type": "http", "url": "http://127.0.0.1:8765/hook/sessionEnd", "timeout": 3 }]
+  }
+}
