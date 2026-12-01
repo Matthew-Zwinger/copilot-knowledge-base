@@ -4,6 +4,7 @@ import hashlib
 import os
 import posixpath
 import re
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
 
@@ -68,6 +69,26 @@ def repo_for(path: str | None) -> str | None:
         return None
     directory = mounted if mounted.is_dir() else mounted.parent
     return _repo_for_mount_dir(str(directory))
+
+
+def majority_repo(paths: list[str] | None) -> str | None:
+    """The repo most of these paths belong to (ties go to the first seen), or None."""
+    counts = Counter(r for r in (repo_for(p) for p in paths or []) if r)
+    return counts.most_common(1)[0][0] if counts else None
+
+
+def file_state(path: str) -> tuple[str, float | None]:
+    """('file', mtime) | ('missing', None) | ('dir', None) | ('unmapped', None) for staleness checks."""
+    mounted = to_mount(path)
+    if mounted is None:
+        return "unmapped", None
+    try:
+        st = mounted.stat()
+    except OSError:
+        # Missing only counts when the mount itself is visible (top-level folder exists).
+        top = mounted.parents[-2] if len(mounted.parents) >= 2 else mounted.parent
+        return ("missing", None) if top.exists() else ("unmapped", None)
+    return ("dir", None) if mounted.is_dir() else ("file", st.st_mtime)
 
 
 def extract_paths(args: object) -> list[str]:

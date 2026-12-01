@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Start the knowledge base containers and wire it into Copilot CLI for this user (macOS/Linux).
 #   - creates .env with a random DB password if missing (KB_HOST_ROOT = --host-root, default: parent of this repo)
+#     and a random KB_TOKEN (required by /hook and /mcp) if .env has none
 #   - docker compose up -d --build, waits for /health
 #   - sets COPILOT_HOOK_ALLOW_LOCALHOST=1 for shells (~/.zshrc, ~/.bash_profile) and, on macOS,
 #     for GUI apps like VS Code (launchctl + a LaunchAgent so it survives reboots)
-#   - copies install/knowledge-base.hooks.json to ~/.copilot/hooks/
-#   - registers the MCP server "knowledge-base" in ~/.copilot/mcp-config.json
+#   - writes ~/.copilot/hooks/knowledge-base.json (hook URLs carry the token)
+#   - registers the MCP server "knowledge-base" (with an Authorization header) in ~/.copilot/mcp-config.json
 #   - appends the knowledge base section to ~/.copilot/copilot-instructions.md (once)
 # Re-running is safe. Windows: use scripts\install.ps1.
 set -euo pipefail
@@ -34,6 +35,16 @@ if [ ! -f .env ]; then
   sed -e "s|^KB_DB_PASSWORD=.*|KB_DB_PASSWORD=$pw|" -e "s|^KB_HOST_ROOT=.*|KB_HOST_ROOT=$host_root|" .env.example >.env
   chmod 600 .env
   echo "Created .env (KB_HOST_ROOT=$host_root)"
+fi
+# Shared secret required by /hook and /mcp; added to older .env files on upgrade.
+token="$(sed -n 's/^KB_TOKEN=//p' .env | tail -n 1 | tr -d '[:space:]')"
+if [ -z "$token" ]; then
+  token="$(openssl rand -hex 32)"
+  grep -v '^KB_TOKEN=' .env >.env.tmp || true
+  echo "KB_TOKEN=$token" >>.env.tmp
+  mv .env.tmp .env
+  chmod 600 .env
+  echo "Generated KB_TOKEN in .env"
 fi
 port="$(sed -n 's/^KB_API_PORT=//p' .env | tr -d '[:space:]')"
 port="${port:-8765}"
@@ -77,18 +88,22 @@ PLIST
 fi
 
 mkdir -p "$copilot_home/hooks"
-sed "s|127\.0\.0\.1:8765|127.0.0.1:$port|g" install/knowledge-base.hooks.json >"$copilot_home/hooks/knowledge-base.json"
+sed -e "s|127\.0\.0\.1:8765|127.0.0.1:$port|g" -e "s|/hook/KB_TOKEN/|/hook/$token/|g" \
+  install/knowledge-base.hooks.json >"$copilot_home/hooks/knowledge-base.json"
+chmod 600 "$copilot_home/hooks/knowledge-base.json"
 
 # Merge the MCP server entry with the API image's Python, so the host needs no Python or jq.
-docker run --rm -i --user "$(id -u):$(id -g)" -e KB_PORT="$port" -v "$copilot_home:/copilot" \
+docker run --rm -i --user "$(id -u):$(id -g)" -e KB_PORT="$port" -e KB_TOKEN="$token" -v "$copilot_home:/copilot" \
   --entrypoint /app/.venv/bin/python copilot-kb-api:latest - <<'PY'
 import json, os, pathlib
 p = pathlib.Path("/copilot/mcp-config.json")
 cfg = json.loads(p.read_text() or "{}") if p.exists() else {}
 cfg.setdefault("mcpServers", {})["knowledge-base"] = {
     "type": "http", "url": f"http://127.0.0.1:{os.environ['KB_PORT']}/mcp", "tools": ["*"],
+    "headers": {"Authorization": f"Bearer {os.environ['KB_TOKEN']}"},
 }
 p.write_text(json.dumps(cfg, indent=2) + "\n")
+p.chmod(0o600)
 PY
 
 instructions="$copilot_home/copilot-instructions.md"

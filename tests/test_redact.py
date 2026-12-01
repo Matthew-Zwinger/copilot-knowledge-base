@@ -39,6 +39,47 @@ def test_leaves_code_alone(text):
     assert redact(text) == text
 
 
+# Synthetic, random-looking values (not real credentials).
+_FAKE_B64 = "Qm9vVhk3ZXJ0Zz5aW8pLm2Nb7Tq1XyR4uIoPaSdFgH0="
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '"REDIS_AUTH": "' + _FAKE_B64 + '"',
+        "export DD_APP_KEY=" + _FAKE_B64,
+        "key copied from portal: " + _FAKE_B64,
+        "x-auth=" + _FAKE_B64,
+    ],
+)
+def test_redacts_keyless_and_auth_values(text):
+    out = redact(text)
+    assert _FAKE_B64[:20] not in out
+    assert REDACTED in out
+
+
+def test_redacts_hook_token_path():
+    out = redact("http://127.0.0.1:8765/hook/AbCdEfGhIjKlMnOpQrStUvWx/postToolUse")
+    assert out == "http://127.0.0.1:8765/hook/" + REDACTED + "/postToolUse"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "commit 1c51683a9f2e4b7d8c0e5f6a7b8c9d0e1f2a3b4c",
+        "id 6140cb0c-3f1e-4c2a-9b8d-7e6f5a4b3c2d",
+        "pod bots-web-automation-agent-844db4dc94-pr274",
+        "class TestAgentCallbackRouterIntegration2",
+        '"OKTA_AUDIENCE": "auth://chrobinson.example"',
+        "- Auth: `start` uses OAuth unless -NoAuth",
+        r"C:\Temp\copilot-tool-result-call_VzdSogv3fQqcE2qUzDPGfxAbc12.txt",
+        "src/kb/copilot-knowledge-base/Documents/Workspace/x1Y2",
+    ],
+)
+def test_entropy_fallback_spares_identifiers(text):
+    assert redact(text) == text
+
+
 def test_sensitive_paths():
     assert is_sensitive_path(r"C:\repo\vault\secrets\secrets.json")
     assert is_sensitive_path(r"C:\repo\vault\vault.env")

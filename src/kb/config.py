@@ -21,6 +21,13 @@ class Settings:
     result_max_chars: int = field(default_factory=lambda: int(os.environ.get("KB_RESULT_MAX_CHARS", "4000")))
     args_max_chars: int = field(default_factory=lambda: int(os.environ.get("KB_ARGS_MAX_CHARS", "8000")))
     retention_days: int = field(default_factory=lambda: int(os.environ.get("KB_RETENTION_DAYS", "180")))
+    # 0 keeps prompts and session summaries forever.
+    prompt_retention_days: int = field(default_factory=lambda: int(os.environ.get("KB_PROMPT_RETENTION_DAYS", "0")))
+    # Shared secret for /hook and /mcp; empty disables auth (not recommended).
+    token: str = field(default_factory=lambda: os.environ.get("KB_TOKEN", ""))
+    max_body_bytes: int = field(default_factory=lambda: int(os.environ.get("KB_MAX_BODY_BYTES", "2000000")))
+    spool_max_bytes: int = field(default_factory=lambda: int(os.environ.get("KB_SPOOL_MAX_BYTES", "50000000")))
+    spool_max_attempts: int = field(default_factory=lambda: int(os.environ.get("KB_SPOOL_MAX_ATTEMPTS", "5")))
     path_map: list[tuple[str, str]] = field(default_factory=_host_roots)
 
 

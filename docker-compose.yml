@@ -20,7 +20,11 @@ services:
       retries: 20
 
   api:
-    build: .
+    build:
+      context: .
+      args:
+        # Unset keeps the Dockerfile default index; set PIP_INDEX_URL in .env to use another mirror.
+        - PIP_INDEX_URL
     image: copilot-kb-api:latest
     container_name: copilot-kb-api
     restart: unless-stopped
@@ -31,6 +35,8 @@ services:
       KB_DATABASE_URL: postgresql://kb:${KB_DB_PASSWORD}@db:5432/copilot_kb
       KB_PATH_MAP: ${KB_HOST_ROOT:?set KB_HOST_ROOT in .env}=/host/root
       KB_RETENTION_DAYS: ${KB_RETENTION_DAYS:-180}
+      KB_PROMPT_RETENTION_DAYS: ${KB_PROMPT_RETENTION_DAYS:-0}
+      KB_TOKEN: ${KB_TOKEN:-}
     ports:
       - "127.0.0.1:${KB_API_PORT:-8765}:8765"
     volumes:

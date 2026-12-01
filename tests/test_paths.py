@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from kb.paths import extract_paths, normalize, to_mount
+from kb.paths import extract_paths, file_state, majority_repo, normalize, to_mount
 
 MAP = [(r"C:\Users\me\Documents\Workspace", "/host/root")]
 MAC_MAP = [("/Users/me/Workspace", "/host/root")]
@@ -36,3 +36,16 @@ def test_extract_paths_handles_strings_lists_and_dedup():
     assert extract_paths({"path": "/Users/me/repo/a.py", "paths": ["/", "rel/x"]}) == ["/Users/me/repo/a.py"]
     assert extract_paths({"command": r"Get-Content C:\a\b.py"}) == []
     assert extract_paths(None) == []
+
+
+def test_majority_repo_and_file_state(tmp_path):
+    for repo in ("alpha", "beta"):
+        (tmp_path / repo / ".git").mkdir(parents=True)
+        (tmp_path / repo / "x.py").write_text("x")
+    alpha, beta = tmp_path / "alpha", tmp_path / "beta"
+    assert majority_repo([str(alpha / "x.py"), str(alpha / "gone.py"), str(beta / "x.py")]) == "alpha"
+    assert majority_repo([str(tmp_path / "x.py")]) is None
+    assert file_state(str(alpha / "x.py"))[0] == "file"
+    assert file_state(str(alpha / "gone.py")) == ("missing", None)
+    assert file_state(str(alpha)) == ("dir", None)
+    assert file_state("relative/x.py") == ("unmapped", None)

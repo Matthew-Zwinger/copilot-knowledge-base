@@ -1,8 +1,10 @@
 import asyncio
 import logging
+import secrets
 from importlib import resources
 
-from psycopg import AsyncConnection
+from psycopg import AsyncConnection, sql
+from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
@@ -11,6 +13,8 @@ from kb.config import settings
 log = logging.getLogger(__name__)
 
 _pool: AsyncConnectionPool | None = None
+_reader: AsyncConnectionPool | None = None
+_reader_dsn: str | None = None
 _lock = asyncio.Lock()
 
 
@@ -31,8 +35,41 @@ async def pool() -> AsyncConnectionPool:
     return _pool
 
 
+async def setup_reader(conn: AsyncConnection) -> None:
+    """Give kb_reader a fresh random password (known only to this process) so kb_sql can log in as it."""
+    global _reader_dsn
+    password = secrets.token_urlsafe(32)
+    await conn.execute(
+        sql.SQL("ALTER ROLE kb_reader WITH LOGIN PASSWORD {} CONNECTION LIMIT 4").format(sql.Literal(password))
+    )
+    _reader_dsn = make_conninfo(settings.database_url, user="kb_reader", password=password)
+
+
+async def reader_pool() -> AsyncConnectionPool:
+    """Pool of connections authenticated as kb_reader: SELECT-only grants, read-only by default."""
+    global _reader
+    if _reader is None:
+        if _reader_dsn is None:
+            raise RuntimeError("reader role not initialised")
+        async with _lock:
+            if _reader is None:
+                p = AsyncConnectionPool(
+                    _reader_dsn,
+                    min_size=0,
+                    max_size=3,
+                    open=False,
+                    kwargs={"row_factory": dict_row, "autocommit": True},
+                )
+                await p.open(wait=False)
+                _reader = p
+    return _reader
+
+
 async def close() -> None:
-    global _pool
+    global _pool, _reader
+    if _reader is not None:
+        await _reader.close()
+        _reader = None
     if _pool is not None:
         await _pool.close()
         _pool = None

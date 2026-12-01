@@ -9,12 +9,42 @@ from psycopg import AsyncConnection
 from psycopg.types.json import Jsonb
 
 from kb.config import settings
-from kb.paths import extract_paths, repo_for, sha256_of
-from kb.redact import is_sensitive_path, mentions_sensitive_file, redact
+from kb.paths import extract_paths, majority_repo, repo_for, sha256_of
+from kb.redact import is_sensitive_path, mentions_sensitive_file, redact, redact_json
 
 EVENTS = ("sessionStart", "userPromptSubmitted", "postToolUse", "postToolUseFailure", "sessionEnd")
 SHELL_TOOLS = ("powershell", "bash", "shell", "read_powershell", "write_powershell")
 SENSITIVE_OMITTED = "[omitted: references a sensitive file]"
+# Results from these tools are attacker-controllable web content; keep the call, drop the text.
+UNTRUSTED_TOOLS = ("web_fetch", "web_search")
+UNTRUSTED_OMITTED = "[omitted: untrusted web content]"
+
+
+def _is_untrusted(tool_name: str) -> bool:
+    return tool_name in UNTRUSTED_TOOLS or tool_name.endswith(tuple("-" + t for t in UNTRUSTED_TOOLS))
+
+
+def _is_sensitive(tool_name: str, raw_args: Any, paths: list[str]) -> bool:
+    return any(is_sensitive_path(p) for p in paths) or (
+        tool_name in SHELL_TOOLS
+        and isinstance(raw_args, dict)
+        and any(isinstance(v, str) and mentions_sensitive_file(v) for v in raw_args.values())
+    )
+
+
+def sanitize_payload(event: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Scrub a raw hook payload before it is queued or spooled, so secrets never touch disk."""
+    if event in ("postToolUse", "postToolUseFailure"):
+        tool_name = str(payload.get("toolName") or "")
+        raw_args = payload.get("toolArgs")
+        omitted = None
+        if _is_sensitive(tool_name, raw_args, extract_paths(raw_args)):
+            omitted = SENSITIVE_OMITTED
+        elif _is_untrusted(tool_name):
+            omitted = UNTRUSTED_OMITTED
+        if omitted:
+            payload = {**payload, "toolResult": {"textResultForLlm": omitted}}
+    return redact_json(payload)
 
 
 def _ts(payload: dict[str, Any]) -> datetime:
@@ -30,21 +60,11 @@ def _truncate(text: str | None, limit: int) -> str | None:
     return text[:limit] + f"\n…[truncated {len(text) - limit} chars]"
 
 
-def _redact_json(value: Any) -> Any:
-    if isinstance(value, str):
-        return redact(value)
-    if isinstance(value, dict):
-        return {k: _redact_json(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_json(v) for v in value]
-    return value
-
-
 def parse_tool_event(event: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Build a redacted tool_events row from a postToolUse / postToolUseFailure payload."""
     tool_name = str(payload.get("toolName") or "unknown")
     raw_args = payload.get("toolArgs")
-    args = _redact_json(raw_args) if raw_args is not None else None
+    args = redact_json(raw_args) if raw_args is not None else None
     paths = extract_paths(raw_args)
     args_text = _truncate(json.dumps(args, ensure_ascii=False) if args is not None else None, settings.args_max_chars)
 
@@ -57,13 +77,11 @@ def parse_tool_event(event: str, payload: dict[str, Any]) -> dict[str, Any]:
     elif tool_result is not None:
         result = str(tool_result)
 
-    sensitive = any(is_sensitive_path(p) for p in paths) or (
-        tool_name in SHELL_TOOLS
-        and isinstance(raw_args, dict)
-        and any(isinstance(v, str) and mentions_sensitive_file(v) for v in raw_args.values())
-    )
+    sensitive = _is_sensitive(tool_name, raw_args, paths)
     if sensitive:
         result = SENSITIVE_OMITTED
+    elif _is_untrusted(tool_name):
+        result = UNTRUSTED_OMITTED
     limit = 500 if "kb_" in tool_name else settings.result_max_chars
     cwd = payload.get("cwd")
     repo = next((r for r in (repo_for(p) for p in paths) if r), None) or repo_for(cwd)
@@ -130,13 +148,18 @@ async def _session_edited_paths(conn: AsyncConnection, session_id: str) -> list[
 
 
 async def upsert_knowledge(conn: AsyncConnection, entry: dict[str, Any]) -> tuple[int, str]:
-    """Insert or update a knowledge row keyed by (kind, repo, lower(title)). Returns (id, action)."""
+    """Insert or update a knowledge row keyed by (kind, repo, lower(title)). Returns (id, action).
+
+    Optional entry keys: as_of (when the paths were observed, default now) and hash_files (default True;
+    False when the files may have changed since, e.g. backfilled history, so staleness falls back to mtime).
+    """
+    paths = list(dict.fromkeys(entry.get("paths") or []))
     row = {
         "kind": entry.get("kind", "fact"),
         "title": redact(entry["title"].strip())[:300],
         "body": redact(entry["body"].strip()),
-        "repo": entry.get("repo"),
-        "paths": list(dict.fromkeys(entry.get("paths") or [])),
+        "repo": entry.get("repo") or majority_repo(paths),
+        "paths": paths,
         "symbols": list(dict.fromkeys(entry.get("symbols") or [])),
         "tags": list(dict.fromkeys(entry.get("tags") or [])),
         "confidence": entry.get("confidence", "medium"),
@@ -159,10 +182,13 @@ async def upsert_knowledge(conn: AsyncConnection, entry: dict[str, Any]) -> tupl
     result = await cur.fetchone()
     kid = result["id"]
     await conn.execute("DELETE FROM knowledge_files WHERE knowledge_id = %s", (kid,))
+    hash_files = entry.get("hash_files", True)
+    as_of = entry.get("as_of") or datetime.now(tz=UTC)
     for p in row["paths"]:
         await conn.execute(
-            "INSERT INTO knowledge_files (knowledge_id, path, sha256) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
-            (kid, p, sha256_of(p)),
+            "INSERT INTO knowledge_files (knowledge_id, path, sha256, as_of) VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT DO NOTHING",
+            (kid, p, sha256_of(p) if hash_files else None, as_of),
         )
     return kid, "created" if result["inserted"] else "updated"
 
@@ -175,7 +201,8 @@ async def _derive_knowledge(conn: AsyncConnection, row: dict[str, Any], raw_args
     name = row["tool_name"]
     if name == "task_complete" and isinstance(raw_args.get("summary"), str) and raw_args["summary"].strip():
         summary = raw_args["summary"]
-        repo = row["repo"] or await _session_repo(conn, sid)
+        edited = await _session_edited_paths(conn, sid)
+        repo = majority_repo(edited) or row["repo"] or await _session_repo(conn, sid)
         await upsert_knowledge(
             conn,
             {
@@ -183,7 +210,7 @@ async def _derive_knowledge(conn: AsyncConnection, row: dict[str, Any], raw_args
                 "title": f"{_first_line(summary)} ({sid[:8]})",
                 "body": summary,
                 "repo": repo,
-                "paths": await _session_edited_paths(conn, sid),
+                "paths": edited,
                 "tags": ["task"],
                 "source": "task_complete",
                 "source_session": sid,
@@ -247,6 +274,11 @@ async def ingest(conn: AsyncConnection, event: str, payload: dict[str, Any]) -> 
             """,
             row,
         )
+        if row["repo"]:
+            # Sessions started outside a repo (e.g. a workspace root) take the first repo they touch.
+            await conn.execute(
+                "UPDATE sessions SET repo = %s WHERE id = %s AND repo IS NULL", (row["repo"], row["session_id"])
+            )
         await _derive_knowledge(conn, row, payload.get("toolArgs"))
     elif event == "sessionEnd":
         await conn.execute(
