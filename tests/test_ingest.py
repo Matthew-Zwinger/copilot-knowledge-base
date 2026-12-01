@@ -1,6 +1,13 @@
 import re
 
-from kb.ingest import SENSITIVE_OMITTED, UNTRUSTED_OMITTED, _first_line, parse_tool_event, sanitize_payload
+from kb.ingest import (
+    SENSITIVE_OMITTED,
+    UNTRUSTED_OMITTED,
+    _first_line,
+    _short_title,
+    parse_tool_event,
+    sanitize_payload,
+)
 from kb.tools import like_escape, or_tsquery, repo_path_regex
 
 BASE = {"sessionId": "s1", "timestamp": 1796074154340, "cwd": r"C:\nowhere", "toolCallId": "t1"}
@@ -50,6 +57,29 @@ def test_long_results_are_truncated():
 
 def test_first_line_skips_markdown_headers():
     assert _first_line("## Summary\n**Added** the `kb` server\nmore") == "Added the kb server"
+
+
+def test_short_title_cuts_at_word_boundary():
+    long = "Yes, it's good to run locally. Both containers were healthy after the restart and everything passed"
+    title = _short_title(long)
+    assert len(title) <= 81 and title.endswith("…") and "  " not in title
+    assert _short_title("Short one") == "Short one"
+
+
+def test_kb_read_tools_are_not_recorded():
+    import asyncio
+
+    from kb.ingest import ingest
+
+    class Conn:
+        calls = 0
+
+        async def execute(self, *a, **k):
+            Conn.calls += 1
+
+    payload = {"sessionId": "s", "toolName": "knowledge-base-kb_search", "toolArgs": {}, "toolResult": {}}
+    asyncio.run(ingest(Conn(), "postToolUse", payload))
+    assert Conn.calls == 1  # only _upsert_session
 
 
 def test_or_tsquery_is_safe():

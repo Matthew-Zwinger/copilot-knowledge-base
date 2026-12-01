@@ -128,6 +128,17 @@ def _first_line(text: str, limit: int = 150) -> str:
     return text.strip()[:limit] or "untitled"
 
 
+def _short_title(text: str, limit: int = 80) -> str:
+    line = _first_line(text, 1000)
+    if len(line) <= limit:
+        return line
+    cut = line[:limit].rsplit(" ", 1)[0] or line[:limit]
+    return cut.rstrip(" ,;:.") + "…"
+
+
+_KB_READ_TOOLS = ("kb_search", "kb_get", "kb_file", "kb_recent", "kb_sql")
+
+
 async def _upsert_session(conn: AsyncConnection, payload: dict[str, Any]) -> None:
     cwd = payload.get("cwd")
     await conn.execute(
@@ -236,7 +247,7 @@ async def _derive_knowledge(conn: AsyncConnection, row: dict[str, Any], raw_args
             conn,
             {
                 "kind": "task_summary",
-                "title": f"{_first_line(summary)} ({sid[:8]})",
+                "title": f"{_short_title(summary)} ({sid[:8]})",
                 "body": summary,
                 "repo": repo,
                 "paths": edited,
@@ -293,6 +304,8 @@ async def ingest(conn: AsyncConnection, event: str, payload: dict[str, Any]) -> 
             (sid, cwd, repo_for(cwd), redact(payload["prompt"]), _ts(payload)),
         )
     elif event in ("postToolUse", "postToolUseFailure"):
+        if str(payload.get("toolName") or "").rsplit("-", 1)[-1] in _KB_READ_TOOLS:
+            return  # the KB's own lookups are noise; kb_save/kb_update still record provenance
         row = parse_tool_event(event, payload)
         cur = await conn.execute(
             """
