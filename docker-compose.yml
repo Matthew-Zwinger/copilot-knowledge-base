@@ -2,7 +2,7 @@ name: copilot-kb
 
 services:
   db:
-    image: postgres:16
+    image: pgvector/pgvector:pg16
     container_name: copilot-kb-db
     restart: unless-stopped
     environment:
@@ -25,6 +25,7 @@ services:
       args:
         # Unset keeps the Dockerfile default index; set PIP_INDEX_URL in .env to use another mirror.
         - PIP_INDEX_URL
+        - HF_ENDPOINT
     image: copilot-kb-api:latest
     container_name: copilot-kb-api
     restart: unless-stopped
@@ -42,9 +43,12 @@ services:
     volumes:
       - ${KB_HOST_ROOT}:/host/root:ro
       - copilot-kb-spool:/data/spool
+      - copilot-kb-models:/data/models
 
 volumes:
   copilot-kb-data:
     name: copilot-kb-data
   copilot-kb-spool:
     name: copilot-kb-spool
+  copilot-kb-models:
+    name: copilot-kb-models

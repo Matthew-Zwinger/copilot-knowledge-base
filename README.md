@@ -131,7 +131,7 @@ uv run ruff check src tests scripts; uv run pytest   # lint + unit tests
 Integration tests need a throwaway Postgres (never the live one; they rotate the `kb_reader` password):
 
 ```bash
-docker run --rm -d --name copilot-kb-test -e POSTGRES_USER=kb -e POSTGRES_PASSWORD=test -e POSTGRES_DB=copilot_kb_test -p 127.0.0.1:5434:5432 postgres:16
+docker run --rm -d --name copilot-kb-test -e POSTGRES_USER=kb -e POSTGRES_PASSWORD=test -e POSTGRES_DB=copilot_kb_test -p 127.0.0.1:5434:5432 pgvector/pgvector:pg16
 KB_TEST_DATABASE_URL=postgresql://kb:test@127.0.0.1:5434/copilot_kb_test uv run pytest tests/test_integration.py
 docker stop copilot-kb-test
 ```
@@ -158,8 +158,29 @@ Restore with the `pg_restore` line above.
   touched files from `~/.copilot/session-store.db`, but there is no earlier tool-call history.
 - Hooks have a 3s timeout and no retry, so events sent while `copilot-kb-api` itself is down are lost
   (the spool covers the database being down, not the API process).
-- Search is lexical (full-text + trigram). The image is plain `postgres:16`; semantic search would need
-  `pgvector/pgvector:pg16` and an embedding step.
+- Search is hybrid: keyword (full-text + trigram) fused with semantic similarity (see below). Tool-call history
+  is not embedded, only knowledge, checkpoints and prompts.
 - Stored content is data from past sessions, not instructions; verify it against the code.
 
 Disable capture temporarily: delete `~/.copilot/hooks/knowledge-base.json` or use `/settings disableAllHooks on`.
+
+## Semantic search
+
+`kb_search` matches by meaning as well as keywords (`mode`: `hybrid` default, `semantic`, `lexical`).
+Text is embedded locally with `BAAI/bge-small-en-v1.5` (384-dim, ONNX via fastembed) inside `kb-api`, so
+nothing leaves the machine. Vectors live in pgvector columns (`pgvector/pgvector:pg16`, migration 004) with
+HNSW cosine indexes, on `knowledge` and `prompts` (prompts of 20+ characters).
+
+- Hybrid ranking is reciprocal-rank fusion of the keyword list and the vector list, then the existing
+  confidence/kind weights; stale entries still sort last. Results show `match` (lexical/semantic/both) and
+  `similarity`. Vector hits below `KB_MIN_SIMILARITY` (default 0.6) are dropped.
+- A background task embeds new and edited rows within seconds (never blocking hooks) and re-embeds everything if
+  `KB_EMBED_MODEL` changes. `scripts/embed_backfill.py` embeds the existing backlog in bulk.
+- If the model is unavailable, search falls back to keywords and says so; `/health` reports `embeddings`
+  (`ready`/`loading`/`unavailable`/`disabled`) and `knowledge_unembedded`. `KB_EMBEDDINGS=0` disables it.
+- The model is cached in the `copilot-kb-models` volume. If the build cannot reach huggingface.co, set
+  `HF_ENDPOINT` to a mirror in `.env`; otherwise it downloads on first use. Behind a TLS-inspecting proxy the container
+  cannot download (certificate errors, `embeddings: unavailable`): run `pwsh scripts/fetch-model.ps1` once to seed the
+  volume using the host's trust store. Vector search is exact (no ANN index), which is fast at this size and never
+  misses filtered matches. Models must output 384 dimensions.
+- Long entries are embedded from the title, tags, symbols and the first ~2000 characters of the body.

@@ -18,7 +18,7 @@ from psycopg_pool import PoolTimeout
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from kb import db
+from kb import db, embed
 from kb.config import settings
 from kb.ingest import EVENTS, ingest, sanitize_payload
 from kb.redact import redact
@@ -191,8 +191,29 @@ async def _init_db() -> None:
             delay = min(delay * 2, 30)
 
 
+async def _embedder() -> None:
+    """Embed new or edited knowledge and prompts in the background; never blocks hooks or the spool."""
+    if not settings.embeddings:
+        return
+    while True:
+        delay = 5
+        if _ready:
+            try:
+                await embed.ensure_loaded()
+                async with (await db.pool()).connection() as conn:
+                    n = await embed.embed_pending(conn)
+                if n:
+                    delay = 0.5
+                embed.status = "ready"
+            except Exception:
+                embed.status = "unavailable"
+                log.exception("embedding failed; retrying in 60s")
+                delay = 60
+        await asyncio.sleep(delay)
+
+
 async def _startup() -> list[asyncio.Task]:
-    return [asyncio.create_task(t) for t in (_init_db(), _drainer(), _maintenance())]
+    return [asyncio.create_task(t) for t in (_init_db(), _drainer(), _maintenance(), _embedder())]
 
 
 def _is_local(request: Request) -> bool:
@@ -256,10 +277,13 @@ async def health(_: Request) -> JSONResponse:
         async with (await db.pool()).connection() as conn:
             cur = await conn.execute(
                 "SELECT (SELECT count(*) FROM knowledge) AS knowledge, (SELECT count(*) FROM tool_events) AS "
-                "tool_events, (SELECT count(*) FROM sessions) AS sessions"
+                "tool_events, (SELECT count(*) FROM sessions) AS sessions, "
+                "(SELECT count(*) FROM knowledge WHERE embedding IS NULL) AS knowledge_unembedded"
             )
             counts = await cur.fetchone()
-        return JSONResponse({"status": "ok", "ready": _ready, **_spool_stats(), **counts})
+            return JSONResponse(
+                {"status": "ok", "ready": _ready, "embeddings": embed.status, **_spool_stats(), **counts}
+            )
     except Exception as e:
         return JSONResponse({"status": "degraded", "error": str(e), **_spool_stats()}, status_code=503)
 

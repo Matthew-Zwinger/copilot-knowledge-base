@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.13"
 dependencies = [
+    "fastembed>=0.9.1",
     "mcp[cli]>=2.3.0",
     "psycopg[binary,pool]>=3.3.9",
     "starlette>=1.10.0",

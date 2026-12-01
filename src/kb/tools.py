@@ -8,7 +8,8 @@ from typing import Annotated, Any, Literal
 from psycopg.errors import UniqueViolation
 from pydantic import Field
 
-from kb import db
+from kb import db, embed
+from kb.config import settings
 from kb.ingest import replace_knowledge_files, upsert_knowledge
 from kb.paths import file_state, normalize, separator, sha256_of
 from kb.redact import redact
@@ -28,6 +29,8 @@ Kind = Literal[
 INSTRUCTIONS = """\
 Local, persistent knowledge base shared by every Copilot session on this machine.
 Before researching code, call kb_search (or kb_file for a specific file) to reuse earlier findings.
+kb_search matches by meaning as well as keywords, so ask in plain language ("how do we log in to carrier
+portals") rather than guessing exact words; exact identifiers still work.
 After learning something durable (architecture, how a flow works, commands, gotchas, decisions),
 call kb_save with a specific title, repo, paths and symbols. Entries flagged possibly_stale reference
 files that changed since they were written: verify, then kb_update(status='verified'|'stale').
@@ -55,7 +58,7 @@ def repo_path_regex(repo: str | None) -> str | None:
 
 def _jsonable(value: Any) -> Any:
     if isinstance(value, dict):
-        return {k: _jsonable(v) for k, v in value.items() if k not in ("tsv", "search_text")}
+        return {k: _jsonable(v) for k, v in value.items() if k not in ("tsv", "search_text", "embedding")}
     if isinstance(value, list | tuple):
         return [_jsonable(v) for v in value]
     if isinstance(value, datetime | date):
@@ -104,17 +107,54 @@ async def _stale_paths(conn, ids: list[int]) -> dict[int, list[str]]:
     return changed
 
 
+_RRF_K = 60
+_KNOWLEDGE_COLS = (
+    "k.id, k.kind, k.title, k.repo, k.paths, k.symbols, k.tags, k.confidence, k.stale, k.source, k.updated_at, "
+    "k.verified_at, left(k.body, 350) AS snippet, length(k.body) AS body_chars"
+)
+_KNOWLEDGE_FILTER = """(%(repo)s::text IS NULL OR lower(k.repo) = lower(%(repo)s)
+                   OR EXISTS (SELECT 1 FROM unnest(k.paths) x WHERE x ~* %(repo_re)s))
+              AND (%(kind)s::text IS NULL OR k.kind = %(kind)s)"""
+
+
+def fuse(lexical: list[dict[str, Any]], semantic: list[dict[str, Any]], key: str = "id") -> list[dict[str, Any]]:
+    """Reciprocal-rank fusion of two ranked lists (rows keyed by `key`), best first.
+
+    Each result carries `rrf` (summed 1/(k+rank)) and `match`: lexical, semantic or both.
+    """
+    merged: dict[Any, dict[str, Any]] = {}
+    for name, rows in (("lexical", lexical), ("semantic", semantic)):
+        for rank, row in enumerate(rows):
+            entry = merged.setdefault(row[key], {**row, "rrf": 0.0, "_via": set()})
+            entry["rrf"] += 1 / (_RRF_K + rank)
+            entry["_via"].add(name)
+            entry.update({k: v for k, v in row.items() if k == "similarity"})
+    out = []
+    for entry in merged.values():
+        via = entry.pop("_via")
+        entry["match"] = "both" if len(via) == 2 else next(iter(via))
+        out.append(entry)
+    return sorted(out, key=lambda e: e["rrf"], reverse=True)
+
+
 async def kb_search(
-    query: Annotated[str, Field(description="Keywords, identifiers, file names or a question")],
+    query: Annotated[
+        str, Field(description="A question or description in plain language (matched by meaning), or exact identifiers")
+    ],
     repo: Annotated[str | None, Field(description="Limit to a repo (git root folder name)")] = None,
     kind: Annotated[Kind | None, Field(description="Limit to one knowledge kind")] = None,
     include_activity: Annotated[
         bool, Field(description="Also search raw tool calls and prompts from past sessions")
     ] = False,
     limit: Annotated[int, Field(ge=1, le=50)] = 10,
+    mode: Annotated[
+        Literal["hybrid", "semantic", "lexical"],
+        Field(description="hybrid (default) combines meaning and keyword matching; lexical is exact words only"),
+    ] = "hybrid",
 ) -> dict[str, Any]:
-    """Search curated knowledge (and optionally past session activity) before researching code."""
+    """Search curated knowledge (and optionally past session activity) by meaning and keywords."""
     tq = or_tsquery(query)
+    qv = await embed.embed_query(query) if mode != "lexical" else None
     params = {
         "tq": tq or "''",
         "q": query,
@@ -123,30 +163,61 @@ async def kb_search(
         "repo_re": repo_path_regex(repo),
         "kind": kind,
         "limit": limit,
+        "pool": limit * 3,
+        "model": settings.embed_model,
+        "min_sim": settings.min_similarity,
+        "qv": embed.vec(qv) if qv else None,
     }
     async with (await db.pool()).connection() as conn:
-        cur = await conn.execute(
-            f"""
-            WITH q AS (SELECT to_tsquery('english', %(tq)s) AS e, to_tsquery('simple', %(tq)s) AS s)
-            SELECT k.id, k.kind, k.title, k.repo, k.paths, k.symbols, k.tags, k.confidence, k.stale, k.source,
-                   k.updated_at, k.verified_at, left(k.body, 350) AS snippet, length(k.body) AS body_chars,
-                   (ts_rank_cd(k.tsv, q.e, 33) + ts_rank_cd(k.tsv, q.s, 33) + word_similarity(%(q)s, k.search_text)
-                       + CASE WHEN k.search_text ILIKE %(like)s THEN 0.5 ELSE 0 END)
-                   * {_CONFIDENCE_WEIGHT} * {_KIND_WEIGHT} AS score
-            FROM knowledge k, q
-            WHERE (k.tsv @@ q.e OR k.tsv @@ q.s OR %(q)s <%% k.search_text OR k.search_text ILIKE %(like)s)
-              AND (%(repo)s::text IS NULL OR lower(k.repo) = lower(%(repo)s)
-                   OR EXISTS (SELECT 1 FROM unnest(k.paths) x WHERE x ~* %(repo_re)s))
-              AND (%(kind)s::text IS NULL OR k.kind = %(kind)s)
-            ORDER BY k.stale, score DESC, k.updated_at DESC
-            LIMIT %(limit)s
-            """,
-            params,
-        )
-        results = await cur.fetchall()
+        lexical: list[dict[str, Any]] = []
+        semantic: list[dict[str, Any]] = []
+        if mode != "semantic" or qv is None:
+            cur = await conn.execute(
+                f"""
+                WITH q AS (SELECT to_tsquery('english', %(tq)s) AS e, to_tsquery('simple', %(tq)s) AS s)
+                SELECT {_KNOWLEDGE_COLS},
+                       {_CONFIDENCE_WEIGHT} * {_KIND_WEIGHT} AS w,
+                       (ts_rank_cd(k.tsv, q.e, 33) + ts_rank_cd(k.tsv, q.s, 33)
+                           + word_similarity(%(q)s, k.search_text)
+                           + CASE WHEN k.search_text ILIKE %(like)s THEN 0.5 ELSE 0 END) * {_CONFIDENCE_WEIGHT}
+                       * {_KIND_WEIGHT} AS score
+                FROM knowledge k, q
+                WHERE (k.tsv @@ q.e OR k.tsv @@ q.s OR %(q)s <%% k.search_text OR k.search_text ILIKE %(like)s)
+                  AND {_KNOWLEDGE_FILTER}
+                ORDER BY k.stale, score DESC, k.updated_at DESC
+                LIMIT %(pool)s
+                """,
+                params,
+            )
+            lexical = await cur.fetchall()
+        if qv:
+            cur = await conn.execute(
+                f"""
+                SELECT {_KNOWLEDGE_COLS}, {_CONFIDENCE_WEIGHT} * {_KIND_WEIGHT} AS w,
+                       1 - (k.embedding <=> %(qv)s::vector) AS similarity
+                FROM knowledge k
+                WHERE k.embedding IS NOT NULL AND k.embedding_model = %(model)s
+                  AND 1 - (k.embedding <=> %(qv)s::vector) >= %(min_sim)s AND {_KNOWLEDGE_FILTER}
+                ORDER BY k.stale, k.embedding <=> %(qv)s::vector
+                LIMIT %(pool)s
+                """,
+                params,
+            )
+            semantic = [r for r in await cur.fetchall() if r["similarity"] >= settings.min_similarity]
+        if mode == "lexical" or qv is None:
+            fused = lexical  # keep the keyword scores as they are, so exact matches are not re-ranked by position
+            for r in fused:
+                r.pop("w")
+                r.update(score=round(float(r["score"]), 3), match="lexical")
+        else:
+            fused = fuse(lexical, semantic)
+            for r in fused:
+                r["score"] = round(r.pop("rrf") * _RRF_K * float(r.pop("w")), 3)
+                if "similarity" in r:
+                    r["similarity"] = round(float(r["similarity"]), 3)
+        results = sorted(fused, key=lambda r: (r["stale"], -r["score"]))[:limit]
         changed = await _stale_paths(conn, [r["id"] for r in results])
         for r in results:
-            r["score"] = round(float(r["score"]), 3)
             if len(r["paths"] or []) > _MAX_PATHS:
                 r["paths_total"] = len(r["paths"])
                 r["paths"] = r["paths"][:_MAX_PATHS]
@@ -155,6 +226,8 @@ async def kb_search(
                 r["changed_file_count"] = len(changed[r["id"]])  # full list via kb_get
         _mark_provenance(results)
         out: dict[str, Any] = {"notice": NOTICE, "knowledge": results}
+        if mode != "lexical" and qv is None:
+            out["semantic"] = "unavailable; showing keyword matches only"
         if include_activity and tq:
             cur = await conn.execute(
                 """
@@ -170,19 +243,45 @@ async def kb_search(
                 params,
             )
             out["tool_events"] = await cur.fetchall()
-            cur = await conn.execute(
-                """
-                SELECT p.session_id, p.repo, left(p.prompt, 500) AS prompt, p.created_at,
-                       left(s.summary, 500) AS session_summary
-                FROM prompts p JOIN sessions s ON s.id = p.session_id
-                WHERE p.tsv @@ to_tsquery('english', %(tq)s)
-                  AND (%(repo)s::text IS NULL OR lower(p.repo) = lower(%(repo)s))
-                ORDER BY ts_rank_cd(p.tsv, to_tsquery('english', %(tq)s)) DESC, p.created_at DESC
-                LIMIT %(limit)s
-                """,
-                params,
+            prompt_cols = (
+                "p.id, p.session_id, p.repo, left(p.prompt, 500) AS prompt, p.created_at, "
+                "left(s.summary, 500) AS session_summary"
             )
-            out["prompts"] = await cur.fetchall()
+            p_lex: list[dict[str, Any]] = []
+            p_sem: list[dict[str, Any]] = []
+            if mode != "semantic" or qv is None:
+                cur = await conn.execute(
+                    f"""
+                    SELECT {prompt_cols}
+                    FROM prompts p JOIN sessions s ON s.id = p.session_id
+                    WHERE p.tsv @@ to_tsquery('english', %(tq)s)
+                      AND (%(repo)s::text IS NULL OR lower(p.repo) = lower(%(repo)s))
+                    ORDER BY ts_rank_cd(p.tsv, to_tsquery('english', %(tq)s)) DESC, p.created_at DESC
+                    LIMIT %(pool)s
+                    """,
+                    params,
+                )
+                p_lex = await cur.fetchall()
+            if qv:
+                cur = await conn.execute(
+                    f"""
+                    SELECT {prompt_cols}, 1 - (p.embedding <=> %(qv)s::vector) AS similarity
+                    FROM prompts p JOIN sessions s ON s.id = p.session_id
+                    WHERE p.embedding IS NOT NULL AND p.embedding_model = %(model)s
+                      AND 1 - (p.embedding <=> %(qv)s::vector) >= %(min_sim)s
+                      AND (%(repo)s::text IS NULL OR lower(p.repo) = lower(%(repo)s))
+                    ORDER BY p.embedding <=> %(qv)s::vector
+                    LIMIT %(pool)s
+                    """,
+                    params,
+                )
+                p_sem = [r for r in await cur.fetchall() if r["similarity"] >= settings.min_similarity]
+            prompts = fuse(p_lex, p_sem)[:limit]
+            for r in prompts:
+                r.pop("rrf", None)
+                if "similarity" in r:
+                    r["similarity"] = round(float(r["similarity"]), 3)
+            out["prompts"] = prompts
     return _jsonable(out)
 
 

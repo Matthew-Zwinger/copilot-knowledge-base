@@ -32,6 +32,11 @@ class Settings:
     max_body_bytes: int = field(default_factory=lambda: int(os.environ.get("KB_MAX_BODY_BYTES", "2000000")))
     spool_max_bytes: int = field(default_factory=lambda: int(os.environ.get("KB_SPOOL_MAX_BYTES", "50000000")))
     spool_max_attempts: int = field(default_factory=lambda: int(os.environ.get("KB_SPOOL_MAX_ATTEMPTS", "5")))
+    embeddings: bool = field(default_factory=lambda: os.environ.get("KB_EMBEDDINGS", "1") != "0")
+    embed_model: str = field(default_factory=lambda: os.environ.get("KB_EMBED_MODEL", "BAAI/bge-small-en-v1.5"))
+    embed_cache: str = field(default_factory=lambda: os.environ.get("KB_EMBED_CACHE", "/data/models"))
+    # Cosine similarity below this is treated as unrelated (bge-small: related 0.64-0.75, unrelated up to ~0.56).
+    min_similarity: float = field(default_factory=lambda: float(os.environ.get("KB_MIN_SIMILARITY", "0.6")))
     path_map: list[tuple[str, str]] = field(default_factory=_host_roots)
 
 

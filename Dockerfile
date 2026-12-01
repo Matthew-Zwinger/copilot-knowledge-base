@@ -14,8 +14,16 @@ RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 RUN uv sync --frozen --no-dev
 
-RUN useradd --create-home kb && mkdir -p /data/spool && chown -R kb /data
+RUN useradd --create-home kb && mkdir -p /data/spool /data/models && chown -R kb /data
 USER kb
+
+# Pre-download the embedding model so the first search is fast. Best effort: behind a proxy that blocks the
+# host, set HF_ENDPOINT to a mirror, or the model is fetched on first use (cached in the models volume).
+ARG HF_ENDPOINT
+ENV KB_EMBED_CACHE=/data/models HF_HUB_DISABLE_XET=1
+RUN HF_ENDPOINT=${HF_ENDPOINT:-https://huggingface.co} /app/.venv/bin/python -c \
+    "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-small-en-v1.5', cache_dir='/data/models')" \
+    || echo "model pre-download skipped; it will download on first use"
 
 EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \

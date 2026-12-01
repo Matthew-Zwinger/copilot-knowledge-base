@@ -2,18 +2,19 @@
 setup_reader rotates the cluster-wide kb_reader password.
 
     docker run --rm -d --name copilot-kb-test -e POSTGRES_USER=kb -e POSTGRES_PASSWORD=test \
-        -e POSTGRES_DB=copilot_kb_test -p 127.0.0.1:5434:5432 postgres:16
+        -e POSTGRES_DB=copilot_kb_test -p 127.0.0.1:5434:5432 pgvector/pgvector:pg16
     KB_TEST_DATABASE_URL=postgresql://kb:test@127.0.0.1:5434/copilot_kb_test uv run pytest tests/test_integration.py
 """
 
 import asyncio
 import dataclasses
 import os
+import re
 import sys
 
 import pytest
 
-from kb import db, tools
+from kb import db, embed, tools
 from kb.config import settings
 from kb.ingest import ingest, upsert_knowledge
 
@@ -25,10 +26,29 @@ if sys.platform == "win32":
 
 WS = r"C:\Users\me\Documents\Workspace"
 
+# Tiny concept space standing in for the real model: words in the same group share a dimension.
+_CONCEPTS = [
+    {"login", "authenticate", "authentication", "credentials", "signin", "password"},
+    {"carrier", "trucking", "shipper", "freight"},
+    {"database", "postgres", "sql", "storage"},
+]
+
+
+def _fake_vec(text: str) -> list[float]:
+    words = set(re.findall(r"[a-z]+", text.lower()))
+    v = [0.0] * embed.DIM
+    for i, group in enumerate(_CONCEPTS):
+        v[i] = float(len(words & group))
+    v[embed.DIM - 1] = 0.01  # never a zero vector
+    norm = sum(x * x for x in v) ** 0.5
+    return [x / norm for x in v]
+
 
 @pytest.fixture
 def run(monkeypatch):
     monkeypatch.setattr(db, "settings", dataclasses.replace(settings, database_url=URL))
+    monkeypatch.setattr(embed, "_embed_documents", lambda texts: [_fake_vec(t) for t in texts])
+    monkeypatch.setattr(embed, "_embed_query", _fake_vec)
 
     def runner(scenario):
         async def wrapped():
@@ -250,3 +270,132 @@ def test_reader_password_is_stable_across_processes(run, monkeypatch):
             return first == db._reader_dsn
 
     assert run(scenario)
+
+
+def test_semantic_search_finds_paraphrase_that_keywords_miss(run):
+    async def scenario():
+        await _save(title="Vault entries", body="Credentials for the carrier portals live in vault.", kind="how_to")
+        await _save(title="Unrelated", body="Rendering of the chart widget", kind="how_to")
+        async with (await db.pool()).connection() as conn:
+            await embed.embed_pending(conn)
+        question = "how do we authenticate with trucking sites"
+        return (
+            await tools.kb_search(question, mode="lexical"),
+            await tools.kb_search(question),
+            await tools.kb_search(question, mode="semantic"),
+        )
+
+    lexical, hybrid, semantic = run(scenario)
+    assert lexical["knowledge"] == []
+    assert [k["title"] for k in hybrid["knowledge"]] == ["Vault entries"]
+    assert hybrid["knowledge"][0]["match"] == "semantic" and hybrid["knowledge"][0]["similarity"] > 0.6
+    assert [k["title"] for k in semantic["knowledge"]] == ["Vault entries"]
+
+
+def test_embed_pending_reembeds_edits_and_search_respects_filters(run):
+    async def scenario():
+        kid, _ = await _save(title="Db notes", body="postgres storage", kind="fact", repo="alpha")
+        await _save(title="Db notes", body="postgres storage", kind="fact", repo="beta")
+        async with (await db.pool()).connection() as conn:
+            first = await embed.embed_pending(conn)
+            again = await embed.embed_pending(conn)
+        await _save(title="Db notes", body="login credentials", kind="fact", repo="alpha")
+        async with (await db.pool()).connection() as conn:
+            edited = await embed.embed_pending(conn)
+        found = await tools.kb_search("sql database", repo="beta", mode="semantic")
+        moved = await tools.kb_search("sql database", repo="alpha", mode="semantic")
+        return kid, first, again, edited, found, moved
+
+    kid, first, again, edited, found, moved = run(scenario)
+    assert (first, again, edited) == (2, 0, 1)
+    assert [k["repo"] for k in found["knowledge"]] == ["beta"]
+    assert moved["knowledge"] == []  # the edited alpha entry is about login now
+
+
+def test_semantic_unavailable_falls_back_to_keywords(run, monkeypatch):
+    async def scenario():
+        await _save(title="Routing", body="request routing", kind="fact")
+
+        def boom(_):
+            raise RuntimeError("no model")
+
+        monkeypatch.setattr(embed, "_embed_query", boom)
+        return await tools.kb_search("routing")
+
+    out = run(scenario)
+    assert [k["title"] for k in out["knowledge"]] == ["Routing"]
+    assert "unavailable" in out["semantic"]
+
+
+def test_direct_text_change_invalidates_embedding_and_stale_vectors_are_not_stored(run):
+    async def scenario():
+        kid, _ = await _save(title="Notes", body="postgres storage", kind="fact")
+        async with (await db.pool()).connection() as conn:
+            await embed.embed_pending(conn)
+            await conn.execute("UPDATE knowledge SET body = 'scrubbed' WHERE id = %s", (kid,))  # e.g. repair.py
+            cur = await conn.execute("SELECT embedding IS NULL AS cleared FROM knowledge WHERE id = %s", (kid,))
+            cleared = (await cur.fetchone())["cleared"]
+            # An edit that lands while the vector is being computed must win over the stale vector.
+            real = embed.embed_documents
+
+            async def edit_midway(texts):
+                await conn.execute("UPDATE knowledge SET body = 'changed again' WHERE id = %s", (kid,))
+                return await real(texts)
+
+            embed.embed_documents = edit_midway
+            try:
+                await embed.embed_pending(conn)
+            finally:
+                embed.embed_documents = real
+            cur = await conn.execute("SELECT embedding IS NULL AS missing FROM knowledge WHERE id = %s", (kid,))
+            return cleared, (await cur.fetchone())["missing"]
+
+    cleared, missing = run(scenario)
+    assert cleared and missing
+
+
+def test_filtered_semantic_search_is_exact_with_many_rows(run):
+    async def scenario():
+        for i in range(60):
+            await _save(title=f"Login {i}", body="login credentials", kind="fact", repo="noise")
+        await _save(title="Target", body="carrier trucking", kind="fact", repo="wanted")
+        async with (await db.pool()).connection() as conn:
+            while await embed.embed_pending(conn, batch=100):
+                pass
+        return await tools.kb_search("freight shipper", repo="wanted", mode="semantic")
+
+    assert [k["title"] for k in run(scenario)["knowledge"]] == ["Target"]
+
+
+def test_stale_entries_do_not_crowd_out_current_ones_and_old_model_vectors_are_ignored(run):
+    async def scenario():
+        for i in range(4):
+            kid, _ = await _save(title=f"Old login {i}", body="login credentials", kind="fact")
+            async with (await db.pool()).connection() as conn:
+                await conn.execute("UPDATE knowledge SET stale = true WHERE id = %s", (kid,))
+        await _save(title="Current login", body="login credentials", kind="fact")
+        async with (await db.pool()).connection() as conn:
+            await embed.embed_pending(conn)
+            lexical = await tools.kb_search("login credentials", mode="lexical", limit=1)
+            semantic = await tools.kb_search("authenticate", mode="semantic", limit=1)
+            await conn.execute("UPDATE knowledge SET embedding_model = 'other-model'")
+            other_model = await tools.kb_search("authenticate", mode="semantic", limit=1)
+        return lexical, semantic, other_model
+
+    lexical, semantic, other_model = run(scenario)
+    assert [k["title"] for k in lexical["knowledge"]] == ["Current login"]
+    assert [k["title"] for k in semantic["knowledge"]] == ["Current login"]
+    assert other_model["knowledge"] == []
+
+
+def test_similarity_cutoff_applies_before_the_candidate_limit(run):
+    async def scenario():
+        for i in range(3):
+            await _save(title=f"Noise {i}", body="database storage", kind="fact")
+        kid, _ = await _save(title="Stale match", body="login credentials", kind="fact")
+        async with (await db.pool()).connection() as conn:
+            await conn.execute("UPDATE knowledge SET stale = true WHERE id = %s", (kid,))
+            await embed.embed_pending(conn)
+        return await tools.kb_search("authenticate", mode="semantic", limit=1)
+
+    assert [k["title"] for k in run(scenario)["knowledge"]] == ["Stale match"]
