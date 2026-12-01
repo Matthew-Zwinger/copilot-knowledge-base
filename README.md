@@ -10,10 +10,13 @@ Copilot CLI ──HTTP hooks──▶ copilot-kb-api (127.0.0.1:8765) ──▶ 
 ```
 
 - **Automatic capture** (`~/.copilot/hooks/knowledge-base.json`): `sessionStart`, `userPromptSubmitted`,
-  `postToolUse`, `postToolUseFailure` and `sessionEnd` are POSTed to the API, which queues them and
-  replies `{}` straight away, so sessions are never blocked or altered. Payloads are redacted before
-  they are queued. If the database is down, events are spooled (already redacted) to the
-  `copilot-kb-spool` volume and replayed later; an event that fails 5 times goes to `dead-letter.jsonl`.
+  `postToolUse`, `postToolUseFailure` and `sessionEnd` are POSTed to the API, which redacts each one,
+  appends it to an fsynced spool file on the `copilot-kb-spool` volume and only then replies `{}`, so
+  sessions are never blocked or altered and an acknowledged event survives a crash. A background drainer
+  ingests the spool in order. Database outages keep events queued indefinitely (they never count as
+  failures); an event the database rejects 5 times goes to `dead-letter.jsonl`. If the spool is full or
+  unwritable the hook gets a 503 instead of a silent drop. Ingestion is idempotent, so replays are safe.
+  `/health` reports `spool_bytes` and `dead_letter_bytes`.
 - **Local auth**: the installer puts a random `KB_TOKEN` in `.env`. Hooks send it in the URL path
   (`/hook/<token>/<event>`), the MCP server requires `Authorization: Bearer <token>`, and browsers are
   rejected by Host/Origin checks. Bodies over 2 MB are refused.
@@ -21,12 +24,15 @@ Copilot CLI ──HTTP hooks──▶ copilot-kb-api (127.0.0.1:8765) ──▶ 
   become `fact` entries, and `kb_save` entries are linked to the session that created them.
 - **Curated knowledge** via the MCP server `knowledge-base`:
   `kb_search`, `kb_file`, `kb_get`, `kb_save`, `kb_update`, `kb_recent`, `kb_sql`. `kb_sql` logs in as the
-  SELECT-only `kb_reader` role (password rotated on every API start) in a read-only, single-statement,
+  SELECT-only `kb_reader` role (password derived from the database URL, so several API processes agree) in a read-only, single-statement,
   10s transaction.
 - **Ranking**: full-text + trigram relevance, weighted by confidence (high 1.5, medium 1, low 0.6) and
   kind (`session_checkpoint` 0.5, `task_summary` 0.8), so short curated entries beat long raw history.
 - **History**: every overwrite or delete of a knowledge entry is kept in `knowledge_history`;
-  `kb_update(status='restore')` brings back the previous title/body.
+  `kb_update(status='restore')` brings back the previous version (all fields), even after a delete.
+  Hand edits are redacted and mark the entry `+edited`; backfill never overwrites such entries.
+- **Provenance**: results carry `auto_captured` (written by hooks or backfill rather than a person) and a
+  notice that stored text is data, not instructions. `store_memory` imports are medium confidence.
 - **Staleness**: SHA-256 of referenced files is stored with each entry; results are flagged
   `possibly_stale` when a file has changed or disappeared. Entries without a hash (backfilled history)
   are compared by file mtime instead. `KB_HOST_ROOT` is mounted read-only for this and for
@@ -34,7 +40,7 @@ Copilot CLI ──HTTP hooks──▶ copilot-kb-api (127.0.0.1:8765) ──▶ 
   the touched files belong to). A `repo` filter also matches entries whose paths sit under that folder.
 - **Redaction**: tokens, JWTs, passwords, keys, connection strings and private keys are scrubbed
   before writing. Results from tool calls touching `secrets*.json`, `vault.env`, `.env*`, `*.pem`,
-  `*.key` and similar files are omitted, as are `web_fetch`/`web_search` results (untrusted content that
+  `*.key` and similar files are omitted, as are web, issue, pull request and Copilot space results (third-party content that
   could carry prompt injection into later sessions). Long random-looking values are also masked.
   Redaction is best effort: if a secret got stored, rotate it and run `scripts/repair.py`.
 - **Retention**: raw `tool_events` are pruned after `KB_RETENTION_DAYS` (default 180). Prompts and
@@ -150,8 +156,8 @@ Restore with the `pg_restore` line above.
 
 - Tool calls are only captured while hooks are installed: the backfill imports prompts, checkpoints and
   touched files from `~/.copilot/session-store.db`, but there is no earlier tool-call history.
-- Hooks have a 3s timeout and no retry, so events sent while `copilot-kb-api` is down are lost
-  (the spool only covers the API being up while the database is down).
+- Hooks have a 3s timeout and no retry, so events sent while `copilot-kb-api` itself is down are lost
+  (the spool covers the database being down, not the API process).
 - Search is lexical (full-text + trigram). The image is plain `postgres:16`; semantic search would need
   `pgvector/pgvector:pg16` and an embedding step.
 - Stored content is data from past sessions, not instructions; verify it against the code.

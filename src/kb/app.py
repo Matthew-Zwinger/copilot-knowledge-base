@@ -1,17 +1,20 @@
 """ASGI app: Copilot hook ingestion (/hook/{event}) + MCP server (/mcp)."""
 
 import asyncio
-import contextlib
 import hmac
 import json
 import logging
+import os
 import time
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
+import psycopg
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
+from psycopg_pool import PoolTimeout
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -29,8 +32,9 @@ mcp = MCPServer("knowledge-base", instructions=INSTRUCTIONS)
 for _tool in ALL_TOOLS:
     mcp.tool()(_tool)
 
-_queue: asyncio.Queue[tuple[str, dict[str, Any]]] = asyncio.Queue(maxsize=10_000)
-_spool_lock = asyncio.Lock()
+# Transient failures leave an event queued; only events the database actively rejects count toward dead-letter.
+TRANSIENT = (psycopg.OperationalError, PoolTimeout, TimeoutError, ConnectionError)
+_ready = False
 
 
 def _spool_dir() -> Path:
@@ -41,16 +45,30 @@ def _spool_dir() -> Path:
 def _append(path: Path, line: str) -> None:
     with path.open("a", encoding="utf-8") as f:
         f.write(line + "\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 
-async def _spool(event: str, payload: dict[str, Any], attempts: int = 0) -> None:
-    """Persist an already-sanitized event for retry; payloads never reach disk unredacted."""
-    async with _spool_lock:
+def _queued_bytes() -> int:
+    d = _spool_dir()
+    return sum(f.stat().st_size for f in (d / "pending.jsonl", *d.glob("processing-*.jsonl")) if f.exists())
+
+
+def spool_event(event: str, payload: dict[str, Any]) -> bool:
+    """Durably append a sanitized event before it is acknowledged. False when it cannot be stored."""
+    try:
         path = _spool_dir() / "pending.jsonl"
-        if path.exists() and path.stat().st_size > settings.spool_max_bytes:
-            log.error("spool is over %d bytes; dropping %s event", settings.spool_max_bytes, event)
-            return
-        _append(path, json.dumps({"event": event, "payload": payload, "attempts": attempts}))
+        if event in ("postToolUse", "postToolUseFailure") and not payload.get("toolCallId"):
+            # Fixed at spool time, so a replay of this event dedupes but a distinct identical call does not.
+            payload = {**payload, "toolCallId": "k:" + uuid.uuid4().hex}
+        if _queued_bytes() > settings.spool_max_bytes:
+            log.error("spool is over %d bytes; rejecting %s event", settings.spool_max_bytes, event)
+            return False
+        _append(path, json.dumps({"event": event, "payload": payload, "attempts": 0}))
+        return True
+    except OSError:
+        log.exception("could not spool %s event", event)
+        return False
 
 
 async def _ingest_one(event: str, payload: dict[str, Any]) -> None:
@@ -58,30 +76,31 @@ async def _ingest_one(event: str, payload: dict[str, Any]) -> None:
         await ingest(conn, event, payload)
 
 
-async def _worker() -> None:
-    while True:
-        event, payload = await _queue.get()
-        try:
-            await _ingest_one(event, payload)
-        except Exception:
-            log.exception("ingest failed for %s; spooling", event)
-            await _spool(event, payload)
-        finally:
-            _queue.task_done()
+def _rewrite(batch: Path, lines: list[str]) -> None:
+    """Atomically replace a batch file with the lines still to do (delete it when none are left)."""
+    if not lines:
+        batch.unlink(missing_ok=True)
+        return
+    tmp = batch.with_suffix(".tmp")
+    with tmp.open("w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, batch)
 
 
-async def _flush_spool() -> int:
-    """Re-ingest spooled events. The batch is renamed first, so a crash re-runs it rather than losing it."""
-    async with _spool_lock:
-        spool = _spool_dir()
-        pending = spool / "pending.jsonl"
-        if pending.exists() and pending.stat().st_size > 0:
-            pending.rename(spool / f"processing-{time.time_ns()}.jsonl")
-        batches = sorted(spool.glob("processing-*.jsonl"))
-    dead_letter = settings.spool_dir / "dead-letter.jsonl"
-    done = 0
-    for batch in batches:
-        for line in batch.read_text(encoding="utf-8").splitlines():
+async def drain_spool() -> tuple[int, bool]:
+    """Ingest spooled events in order. Returns (ingested, healthy); unhealthy means back off and retry."""
+    spool = _spool_dir()
+    pending = spool / "pending.jsonl"
+    if pending.exists() and pending.stat().st_size > 0:
+        pending.rename(spool / f"processing-{time.time_ns()}.jsonl")
+    dead_letter = spool / "dead-letter.jsonl"
+    done, healthy = 0, True
+    for batch in sorted(spool.glob("processing-*.jsonl")):
+        lines = batch.read_text(encoding="utf-8").splitlines()
+        keep: list[str] = []
+        for i, line in enumerate(lines):
             try:
                 item = json.loads(line)
                 event, payload = item["event"], sanitize_payload(item["event"], item["payload"])
@@ -92,23 +111,50 @@ async def _flush_spool() -> int:
             try:
                 await _ingest_one(event, payload)
                 done += 1
+            except TRANSIENT as e:
+                log.warning("database unavailable (%s); keeping %d spooled events", e, len(lines) - i)
+                keep.extend(lines[i:])
+                healthy = False
+                break
             except Exception:
                 attempts = int(item.get("attempts", 0)) + 1
+                entry = json.dumps({"event": event, "payload": payload, "attempts": attempts})
                 if attempts >= settings.spool_max_attempts:
-                    log.exception("spooled %s event failed %d times; moved to dead-letter", event, attempts)
-                    _append(dead_letter, json.dumps({"event": event, "payload": payload, "attempts": attempts}))
+                    log.exception("spooled %s event rejected %d times; moved to dead-letter", event, attempts)
+                    _append(dead_letter, entry)
                 else:
-                    await _spool(event, payload, attempts)
-        batch.unlink()
-    return done
+                    # Keep order: later events may depend on this one, so retry it before them.
+                    keep.append(entry)
+                    keep.extend(lines[i + 1 :])
+                    healthy = False
+                    break
+        _rewrite(batch, keep)
+        if not healthy:
+            break
+    return done, healthy
+
+
+async def _drainer() -> None:
+    while True:
+        delay = 1
+        if _ready:
+            try:
+                n, healthy = await drain_spool()
+                if n:
+                    log.info("ingested %d spooled events", n)
+                delay = 1 if healthy else 10
+            except Exception:
+                log.exception("spool drain failed")
+                delay = 10
+        await asyncio.sleep(delay)
 
 
 async def _maintenance() -> None:
     while True:
+        await asyncio.sleep(60)
+        if not _ready:
+            continue
         try:
-            n = await _flush_spool()
-            if n:
-                log.info("re-ingested %d spooled events", n)
             async with (await db.pool()).connection() as conn:
                 await conn.execute(
                     "DELETE FROM tool_events WHERE created_at < now() - make_interval(days => %s)",
@@ -124,22 +170,29 @@ async def _maintenance() -> None:
                     )
         except Exception:
             log.exception("maintenance failed")
-        await asyncio.sleep(60)
 
 
-async def _startup() -> list[asyncio.Task]:
-    for attempt in range(30):
+async def _init_db() -> None:
+    """Retry migrations and reader setup until the database is up; hooks are accepted (spooled) meanwhile."""
+    global _ready
+    delay = 2
+    while True:
         try:
             async with (await db.pool()).connection() as conn:
                 applied = await db.migrate(conn)
                 await db.setup_reader(conn)
             log.info("database ready; applied migrations: %s", applied or "none")
-            break
+            _ready = True
+            return
         except Exception as e:
-            log.warning("database not ready (%s), retrying (%d)", e, attempt)
+            log.warning("database not ready (%s); retrying in %ds", e, delay)
             await db.close()
-            await asyncio.sleep(2)
-    return [asyncio.create_task(_worker()), asyncio.create_task(_maintenance())]
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+
+
+async def _startup() -> list[asyncio.Task]:
+    return [asyncio.create_task(t) for t in (_init_db(), _drainer(), _maintenance())]
 
 
 def _is_local(request: Request) -> bool:
@@ -171,12 +224,8 @@ async def _hook(request: Request, event: str, token: str | None) -> JSONResponse
         payload = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return JSONResponse({"error": "invalid json"}, status_code=400)
-    if isinstance(payload, dict):
-        payload = sanitize_payload(event, payload)
-        try:
-            _queue.put_nowait((event, payload))
-        except asyncio.QueueFull:
-            await _spool(event, payload)
+    if isinstance(payload, dict) and not spool_event(event, sanitize_payload(event, payload)):
+        return JSONResponse({"error": "spool unavailable"}, status_code=503)
     # Empty object: never alter the tool result or block the session.
     return JSONResponse({})
 
@@ -192,6 +241,15 @@ async def legacy_hook(request: Request) -> JSONResponse:
     return await _hook(request, request.path_params["event"], None)
 
 
+def _spool_stats() -> dict[str, int]:
+    d = settings.spool_dir
+    size = lambda files: sum(f.stat().st_size for f in files if f.exists())  # noqa: E731
+    return {
+        "spool_bytes": size([d / "pending.jsonl", *d.glob("processing-*.jsonl")]),
+        "dead_letter_bytes": size([d / "dead-letter.jsonl"]),
+    }
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health(_: Request) -> JSONResponse:
     try:
@@ -201,9 +259,9 @@ async def health(_: Request) -> JSONResponse:
                 "tool_events, (SELECT count(*) FROM sessions) AS sessions"
             )
             counts = await cur.fetchone()
-        return JSONResponse({"status": "ok", "queue": _queue.qsize(), **counts})
+        return JSONResponse({"status": "ok", "ready": _ready, **_spool_stats(), **counts})
     except Exception as e:
-        return JSONResponse({"status": "degraded", "error": str(e)}, status_code=503)
+        return JSONResponse({"status": "degraded", "error": str(e), **_spool_stats()}, status_code=503)
 
 
 class _McpTokenAuth:
@@ -243,8 +301,6 @@ def create_app():
             async with inner(a) as state:
                 yield state
         finally:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(_queue.join(), timeout=5)
             for t in tasks:
                 t.cancel()
             await db.close()

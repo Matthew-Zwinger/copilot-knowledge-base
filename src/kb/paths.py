@@ -1,16 +1,17 @@
 """Map host paths (Windows or macOS/Linux) into the container mount, find git repos, and hash files."""
 
 import hashlib
+import ntpath
 import os
 import posixpath
 import re
 from collections import Counter
 from functools import lru_cache
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 from kb.config import settings
 
-_WIN_ABS = re.compile(r"^[A-Za-z]:[\\/]")
+_WIN_ABS = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/])")  # C:\x or \\server\share
 _PATH_KEYS = ("path", "paths", "file_path", "filePath", "file", "directory", "cwd")
 
 
@@ -25,7 +26,7 @@ def separator(path: str) -> str:
 
 def normalize(path: str) -> str:
     if _WIN_ABS.match(path):
-        return str(PureWindowsPath(path))
+        return ntpath.normpath(path)  # also collapses .. so a path cannot climb out of its root
     if path.startswith("/"):
         return posixpath.normpath(path)
     return path
@@ -44,10 +45,12 @@ def to_mount(path: str | None, path_map: list[tuple[str, str]] | None = None) ->
     for host, mount in mapping:
         if not is_absolute(host) or separator(host) != sep:
             continue
-        host_n = normalize(host)
+        host_n = normalize(host).rstrip(sep)  # a drive root "C:\\" becomes "C:"
         if p.lower() == host_n.lower() or p.lower().startswith(host_n.lower() + sep):
             rel = p[len(host_n) :].strip(sep)
-            return Path(mount, *rel.split(sep)) if rel else Path(mount)
+            target = Path(mount, *rel.split(sep)) if rel else Path(mount)
+            # Symlinks and odd segments must not lead outside the mount.
+            return target if target.resolve().is_relative_to(Path(mount).resolve()) else None
     return None
 
 

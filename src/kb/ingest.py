@@ -1,5 +1,6 @@
 """Turn Copilot CLI hook payloads into rows."""
 
+import hashlib
 import json
 import re
 from datetime import UTC, datetime
@@ -16,12 +17,23 @@ EVENTS = ("sessionStart", "userPromptSubmitted", "postToolUse", "postToolUseFail
 SHELL_TOOLS = ("powershell", "bash", "shell", "read_powershell", "write_powershell")
 SENSITIVE_OMITTED = "[omitted: references a sensitive file]"
 # Results from these tools are attacker-controllable web content; keep the call, drop the text.
-UNTRUSTED_TOOLS = ("web_fetch", "web_search")
-UNTRUSTED_OMITTED = "[omitted: untrusted web content]"
+# Issue/PR/space text is written by third parties too, so it gets the same treatment.
+UNTRUSTED_TOOLS = (
+    "web_fetch",
+    "web_search",
+    "issue_read",
+    "pull_request_read",
+    "list_issues",
+    "search_issues",
+    "list_pull_requests",
+    "search_pull_requests",
+    "get_copilot_space",
+)
+UNTRUSTED_OMITTED = "[omitted: untrusted external content]"
 
 
 def _is_untrusted(tool_name: str) -> bool:
-    return tool_name in UNTRUSTED_TOOLS or tool_name.endswith(tuple("-" + t for t in UNTRUSTED_TOOLS))
+    return tool_name.rsplit("-", 1)[-1] in UNTRUSTED_TOOLS
 
 
 def _is_sensitive(tool_name: str, raw_args: Any, paths: list[str]) -> bool:
@@ -85,9 +97,16 @@ def parse_tool_event(event: str, payload: dict[str, Any]) -> dict[str, Any]:
     limit = 500 if "kb_" in tool_name else settings.result_max_chars
     cwd = payload.get("cwd")
     repo = next((r for r in (repo_for(p) for p in paths) if r), None) or repo_for(cwd)
+    session_id = payload.get("sessionId") or "unknown"
+    # Without a call id, a content hash keeps replays of the same event idempotent.
+    call_id = (
+        payload.get("toolCallId")
+        or "h:"
+        + hashlib.sha1(f"{session_id}|{tool_name}|{payload.get('timestamp')}|{args_text}".encode()).hexdigest()[:24]
+    )
     return {
-        "session_id": payload.get("sessionId") or "unknown",
-        "tool_call_id": payload.get("toolCallId"),
+        "session_id": session_id,
+        "tool_call_id": call_id,
         "tool_name": tool_name,
         "args": Jsonb(args) if args is not None else None,
         "args_text": args_text,
@@ -147,11 +166,25 @@ async def _session_edited_paths(conn: AsyncConnection, session_id: str) -> list[
     return [r["p"] for r in await cur.fetchall()]
 
 
-async def upsert_knowledge(conn: AsyncConnection, entry: dict[str, Any]) -> tuple[int, str]:
+async def replace_knowledge_files(
+    conn: AsyncConnection, kid: int, paths: list[str], as_of: datetime | None = None, hash_files: bool = True
+) -> None:
+    await conn.execute("DELETE FROM knowledge_files WHERE knowledge_id = %s", (kid,))
+    as_of = as_of or datetime.now(tz=UTC)
+    for p in paths:
+        await conn.execute(
+            "INSERT INTO knowledge_files (knowledge_id, path, sha256, as_of) VALUES (%s, %s, %s, %s) "
+            "ON CONFLICT DO NOTHING",
+            (kid, p, sha256_of(p) if hash_files else None, as_of),
+        )
+
+
+async def upsert_knowledge(conn: AsyncConnection, entry: dict[str, Any]) -> tuple[int | None, str]:
     """Insert or update a knowledge row keyed by (kind, repo, lower(title)). Returns (id, action).
 
-    Optional entry keys: as_of (when the paths were observed, default now) and hash_files (default True;
-    False when the files may have changed since, e.g. backfilled history, so staleness falls back to mtime).
+    Optional entry keys: as_of (when the paths were observed, default now), hash_files (default True; False when
+    the files may have changed since, e.g. backfilled history, so staleness falls back to mtime) and protect
+    (True: never overwrite a row whose source differs, i.e. one a person has edited; returns (None, "skipped")).
     """
     paths = list(dict.fromkeys(entry.get("paths") or []))
     row = {
@@ -160,37 +193,33 @@ async def upsert_knowledge(conn: AsyncConnection, entry: dict[str, Any]) -> tupl
         "body": redact(entry["body"].strip()),
         "repo": entry.get("repo") or majority_repo(paths),
         "paths": paths,
-        "symbols": list(dict.fromkeys(entry.get("symbols") or [])),
-        "tags": list(dict.fromkeys(entry.get("tags") or [])),
+        "symbols": [redact(x) for x in dict.fromkeys(entry.get("symbols") or [])],
+        "tags": [redact(x) for x in dict.fromkeys(entry.get("tags") or [])],
         "confidence": entry.get("confidence", "medium"),
         "source": entry.get("source", "manual"),
         "source_session": entry.get("source_session"),
     }
+    guard = "WHERE knowledge.source = EXCLUDED.source" if entry.get("protect") else ""
     cur = await conn.execute(
-        """
+        f"""
         INSERT INTO knowledge (kind, title, body, repo, paths, symbols, tags, confidence, source, source_session)
         VALUES (%(kind)s, %(title)s, %(body)s, %(repo)s, %(paths)s, %(symbols)s, %(tags)s, %(confidence)s,
                 %(source)s, %(source_session)s)
         ON CONFLICT (kind, coalesce(repo, ''), lower(title)) DO UPDATE SET
             body = EXCLUDED.body, paths = EXCLUDED.paths, symbols = EXCLUDED.symbols, tags = EXCLUDED.tags,
-            confidence = EXCLUDED.confidence, source_session = coalesce(EXCLUDED.source_session,
+            confidence = EXCLUDED.confidence, source = EXCLUDED.source,
+            source_session = coalesce(EXCLUDED.source_session,
             knowledge.source_session), stale = false, updated_at = now()
+        {guard}
         RETURNING id, (xmax = 0) AS inserted
-        """,
+        """,  # noqa: S608 - guard is a constant
         row,
     )
     result = await cur.fetchone()
-    kid = result["id"]
-    await conn.execute("DELETE FROM knowledge_files WHERE knowledge_id = %s", (kid,))
-    hash_files = entry.get("hash_files", True)
-    as_of = entry.get("as_of") or datetime.now(tz=UTC)
-    for p in row["paths"]:
-        await conn.execute(
-            "INSERT INTO knowledge_files (knowledge_id, path, sha256, as_of) VALUES (%s, %s, %s, %s) "
-            "ON CONFLICT DO NOTHING",
-            (kid, p, sha256_of(p) if hash_files else None, as_of),
-        )
-    return kid, "created" if result["inserted"] else "updated"
+    if result is None:
+        return None, "skipped"
+    await replace_knowledge_files(conn, result["id"], paths, entry.get("as_of"), entry.get("hash_files", True))
+    return result["id"], "created" if result["inserted"] else "updated"
 
 
 async def _derive_knowledge(conn: AsyncConnection, row: dict[str, Any], raw_args: Any) -> None:
@@ -232,7 +261,7 @@ async def _derive_knowledge(conn: AsyncConnection, row: dict[str, Any], raw_args
                 "body": body,
                 "repo": row["repo"] or await _session_repo(conn, sid),
                 "tags": [subject, "memory"],
-                "confidence": "high",
+                "confidence": "medium",
                 "source": "store_memory",
                 "source_session": sid,
             },
@@ -251,7 +280,8 @@ async def ingest(conn: AsyncConnection, event: str, payload: dict[str, Any]) -> 
     await _upsert_session(conn, payload)
     if event == "sessionStart":
         await conn.execute(
-            "UPDATE sessions SET source = %s, initial_prompt = coalesce(%s, initial_prompt), started_at = %s "
+            "UPDATE sessions SET source = %s, initial_prompt = coalesce(%s, initial_prompt), "
+            "started_at = LEAST(started_at, %s) "
             "WHERE id = %s",
             (payload.get("source"), redact(payload.get("initialPrompt")), _ts(payload), sid),
         )
@@ -264,22 +294,25 @@ async def ingest(conn: AsyncConnection, event: str, payload: dict[str, Any]) -> 
         )
     elif event in ("postToolUse", "postToolUseFailure"):
         row = parse_tool_event(event, payload)
-        await conn.execute(
+        cur = await conn.execute(
             """
             INSERT INTO tool_events (session_id, tool_call_id, tool_name, args, args_text, result_excerpt, success,
                                      error, cwd, repo, paths, created_at)
             VALUES (%(session_id)s, %(tool_call_id)s, %(tool_name)s, %(args)s, %(args_text)s, %(result_excerpt)s,
                     %(success)s, %(error)s, %(cwd)s, %(repo)s, %(paths)s, %(created_at)s)
             ON CONFLICT (session_id, tool_call_id) DO NOTHING
+            RETURNING id
             """,
             row,
         )
+        inserted = await cur.fetchone() is not None
         if row["repo"]:
             # Sessions started outside a repo (e.g. a workspace root) take the first repo they touch.
             await conn.execute(
                 "UPDATE sessions SET repo = %s WHERE id = %s AND repo IS NULL", (row["repo"], row["session_id"])
             )
-        await _derive_knowledge(conn, row, payload.get("toolArgs"))
+        if inserted:  # a replayed event must not re-run derivation and overwrite newer knowledge
+            await _derive_knowledge(conn, row, payload.get("toolArgs"))
     elif event == "sessionEnd":
         await conn.execute(
             "UPDATE sessions SET ended_at = %s, end_reason = %s WHERE id = %s",

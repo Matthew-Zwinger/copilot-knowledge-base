@@ -13,8 +13,17 @@ _SECRET_KEYS = (
     r"password|passwd|passphrase|pwd|secret|client[_-]?secret|api[_-]?key|app[_-]?key|access[_-]?key"
     r"|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|private[_-]?key"
     r"|connection[_-]?string|conn[_-]?str|sas[_-]?token|sas|account[_-]?key|[_.-]auth|credentials?|signature"
-    r"|signing[_-]?key|encryption[_-]?key|master[_-]?key|shared[_-]?key|webhook[_-]?secret"
+    r"|signing[_-]?key|encryption[_-]?key|master[_-]?key|shared[_-]?key|webhook[_-]?secret|authorization"
 )
+_SECRET_KEY_NAME = re.compile(r"(?i)[\w.-]*(?:" + _SECRET_KEYS + r")")
+
+# Values that are code or placeholders rather than secrets: env lookups, literals, attribute access, calls.
+# Lower-case attribute/call shapes are case-sensitive on purpose, so "Summer.Fall2024" is still a secret.
+_CODE_BODY = (
+    r"(?i:\$|\{|os\.|env\b|environ|getenv|process\.|none\b|null\b|true\b|false\b)|\[REDACTED"
+    r"|(?-i:[a-z_]\w*\.[a-z_]|[a-z_][a-z_.]*\()"
+)
+_CODE_RE = re.compile(_CODE_BODY)
 
 # Bare, high-entropy tokens (base64/base64url) that carry no telling key name.
 _CANDIDATE = re.compile(r"(?<![A-Za-z0-9+/_\-])[A-Za-z0-9+/_\-]{32,}={0,2}(?![A-Za-z0-9+/_\-=])")
@@ -28,16 +37,35 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), REDACTED),
     (re.compile(r"\bhv[sbr]\.[A-Za-z0-9_-]{20,}"), REDACTED),
     (re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}"), REDACTED),
+    # Provider keys that carry readable prefixes (OpenAI/Anthropic, Stripe, Google, GitLab, npm).
+    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}"), REDACTED),
+    (re.compile(r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"), REDACTED),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{35}"), REDACTED),
+    (re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"), REDACTED),
+    (re.compile(r"\bnpm_[A-Za-z0-9]{36}"), REDACTED),
     (re.compile(r"(?i)\b(AccountKey|SharedAccessKey|SharedAccessSignature|sig)=[^;&\s\"']+"), r"\1=" + REDACTED),
     (re.compile(r"\b([a-z][a-z0-9+.-]*://[^:/\s@]+:)[^@\s/]+(@)"), r"\1" + REDACTED + r"\2"),
     # Knowledge base hook URLs carry the API token as a path segment.
     (re.compile(r"(/hook/)[A-Za-z0-9_-]{20,}(?=/)"), r"\1" + REDACTED),
-    # key = value / "key": "value" / key: value; skip values that look like code (calls, attribute access).
+    # key = "quoted value" (spaces allowed): redact through the closing quote.
     (
         re.compile(
-            r"(?i)(\b[\w.-]*(?:" + _SECRET_KEYS + r")[\"']?\s*[:=]\s*[\"']?)"
-            r"(?![\"']?\s*(?:\$|\{|os\.|env|getenv|process\.|None|null|true|false|\[REDACTED|[A-Za-z_]\w*\.[A-Za-z_]))"
-            r"([^\s\"',;&}(){}<>]{6,})(?![\w(.])"
+            r"(?i)(\b[\w.-]*(?:"
+            + _SECRET_KEYS
+            + r")[\"']?\s*[:=]\s*)([\"'])(?!\s*(?:"
+            + _CODE_BODY
+            + r"))(?:(?!\2)[^\\\n]|\\.){6,}\2"
+        ),
+        r"\1\2" + REDACTED + r"\2",
+    ),
+    # key = value / key: value; the value runs to whitespace or a delimiter and may contain parentheses.
+    (
+        re.compile(
+            r"(?i)(\b[\w.-]*(?:"
+            + _SECRET_KEYS
+            + r")[\"']?\s*[:=]\s*)(?![\"']?\s*(?:"
+            + _CODE_BODY
+            + r"))([^\s\"',;&}{<>]{6,})"
         ),
         r"\1" + REDACTED,
     ),
@@ -61,8 +89,11 @@ def _looks_random(token: str) -> bool:
     if re.fullmatch(r"(?:[A-Za-z][a-z0-9]*[_-]?)+", body) and not re.search(r"[0-9].*[A-Z].*[0-9]", body):
         return False  # CamelCase / snake identifiers such as TestAgentCallbackRouter2
     segments = re.split(r"[/_-]", body)
-    if len(segments) > 1 and any(re.fullmatch(r"[a-z]{4,}", s) for s in segments):
-        return False  # paths, URL fragments and named files such as copilot-tool-result-call_Vzd...
+    if len(segments) > 1:
+        words = sum(len(s) for s in segments if re.fullmatch(r"[A-Za-z]{4,}", s))
+        # Paths and named files are mostly words; a key with a readable prefix is mostly random.
+        if (len(body) < 40 and words) or words >= 0.3 * len(body):
+            return False
     return _entropy(body) >= 4.3
 
 
@@ -78,12 +109,25 @@ def redact(text: str | None) -> str | None:
     return _CANDIDATE.sub(_redact_random, text)
 
 
+def _redact_item(key: str, value: Any) -> Any:
+    """A value stored under a secret-looking key is scrubbed even when the value itself looks harmless."""
+    if (
+        isinstance(value, str)
+        and len(value) >= 6
+        and isinstance(key, str)
+        and _SECRET_KEY_NAME.fullmatch(key)
+        and not _CODE_RE.match(value.lstrip())
+    ):
+        return REDACTED
+    return redact_json(value)
+
+
 def redact_json(value: Any) -> Any:
     """Recursively redact every string in a JSON-like structure."""
     if isinstance(value, str):
         return redact(value)
     if isinstance(value, dict):
-        return {k: redact_json(v) for k, v in value.items()}
+        return {k: _redact_item(k, v) for k, v in value.items()}
     if isinstance(value, list):
         return [redact_json(v) for v in value]
     return value

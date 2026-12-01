@@ -125,23 +125,25 @@ async def main() -> None:
                 continue
             sid = c["session_id"]
             paths = checkpoint_paths(files, sid)
-            await upsert_knowledge(
-                conn,
-                {
-                    "kind": "session_checkpoint",
-                    "title": f"{c['title'] or 'Checkpoint'} ({sid[:8]} #{c['checkpoint_number']})",
-                    "body": "\n\n".join(parts),
-                    "repo": checkpoint_repo(paths, sid, repos),
-                    "paths": paths,
-                    "tags": ["checkpoint", "backfill"],
-                    "source": "backfill",
-                    "source_session": sid,
-                    "confidence": "low",
-                    # The files may have changed between the checkpoint and now: judge staleness by mtime.
-                    "hash_files": False,
-                    "as_of": _ts(c["created_at"]),
-                },
-            )
+            async with conn.transaction():  # the entry and its file rows land together or not at all
+                await upsert_knowledge(
+                    conn,
+                    {
+                        "kind": "session_checkpoint",
+                        "title": f"{c['title'] or 'Checkpoint'} ({sid[:8]} #{c['checkpoint_number']})",
+                        "body": "\n\n".join(parts),
+                        "repo": checkpoint_repo(paths, sid, repos),
+                        "paths": paths,
+                        "tags": ["checkpoint", "backfill"],
+                        "source": "backfill",
+                        "source_session": sid,
+                        "confidence": "low",
+                        # The files may have changed between the checkpoint and now: judge staleness by mtime.
+                        "hash_files": False,
+                        "protect": True,  # never overwrite an entry a person has edited
+                        "as_of": _ts(c["created_at"]),
+                    },
+                )
             counts["checkpoints"] += 1
     print(counts)
 

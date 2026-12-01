@@ -10,7 +10,11 @@ def _host_roots() -> list[tuple[str, str]]:
     for item in raw.split(";"):
         if "=" in item:
             host, mount = item.split("=", 1)
-            roots.append((host.strip().rstrip("\\/"), mount.strip().rstrip("/")))
+            host = host.strip()
+            stripped = host.rstrip("\\/")
+            if len(stripped) == 2 and stripped.endswith(":"):
+                stripped += "\\"  # keep a drive root such as C:\\
+            roots.append((stripped, mount.strip().rstrip("/") or "/"))
     return roots
 
 

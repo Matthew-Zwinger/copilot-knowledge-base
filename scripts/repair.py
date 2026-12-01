@@ -49,6 +49,7 @@ async def _update(conn: AsyncConnection, query: sql.Composable, params: tuple) -
 
 async def rescrub(conn: AsyncConnection) -> dict[str, int]:
     changed: dict[str, int] = {}
+    conflicts: list[int] = []
     for table, column in TEXT_COLUMNS:
         cur = await conn.execute(
             sql.SQL("SELECT id, {c} AS v FROM {t} WHERE {c} IS NOT NULL").format(
@@ -61,8 +62,15 @@ async def rescrub(conn: AsyncConnection) -> dict[str, int]:
         n = 0
         for r in await cur.fetchall():
             new = redact(r["v"])
-            if new != r["v"] and await _update(conn, update, (new, r["id"])):
+            if new == r["v"]:
+                continue
+            if await _update(conn, update, (new, r["id"])):
                 n += 1
+            elif (table, column) == ("knowledge", "title") and await _update(
+                conn, update, (f"{new[:280]} [dup {r['id']}]", r["id"])
+            ):
+                n += 1
+                conflicts.append(r["id"])
         changed[f"{table}.{column}"] = n
     cur = await conn.execute("SELECT id, args FROM tool_events WHERE args IS NOT NULL")
     n = 0
@@ -72,6 +80,23 @@ async def rescrub(conn: AsyncConnection) -> dict[str, int]:
             await conn.execute("UPDATE tool_events SET args = %s WHERE id = %s", (Jsonb(new), r["id"]))
             n += 1
     changed["tool_events.args"] = n
+    for table in ("knowledge", "knowledge_history"):
+        for column in ("tags", "symbols"):
+            cur = await conn.execute(
+                sql.SQL("SELECT id, {c} AS v FROM {t}").format(c=sql.Identifier(column), t=sql.Identifier(table))
+            )
+            for r in await cur.fetchall():
+                new = [redact(x) for x in r["v"]]
+                if new != r["v"]:
+                    await conn.execute(
+                        sql.SQL("UPDATE {t} SET {c} = %s WHERE id = %s").format(
+                            t=sql.Identifier(table), c=sql.Identifier(column)
+                        ),
+                        (new, r["id"]),
+                    )
+                    changed[f"{table}.{column}"] = changed.get(f"{table}.{column}", 0) + 1
+    if conflicts:
+        print("knowledge titles renamed to avoid a duplicate after redaction:", conflicts)
     return changed
 
 

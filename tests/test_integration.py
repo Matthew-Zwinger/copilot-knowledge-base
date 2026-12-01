@@ -150,3 +150,103 @@ def test_hook_ingest_stores_redacted_events(run):
 
     args = run(scenario)
     assert "Zk3qP9vLm2Xw8RtY5nB7cD1eF4gH6jK0" not in args
+
+
+def test_restore_recreates_deleted_entry_with_its_metadata(run):
+    async def scenario():
+        kid, _ = await _save(
+            title="Deleted by mistake",
+            body="keep me",
+            kind="gotcha",
+            paths=[rf"{WS}\r\a.py"],
+            tags=["t"],
+            symbols=["Sym"],
+            confidence="high",
+        )
+        await tools.kb_update(kid, status="delete")
+        restored = await tools.kb_update(kid, status="restore")
+        return restored, await tools.kb_get(kid)
+
+    restored, row = run(scenario)
+    assert restored["action"] == "recreated"
+    assert (row["body"], row["kind"], row["tags"], row["symbols"], row["confidence"]) == (
+        "keep me",
+        "gotcha",
+        ["t"],
+        ["Sym"],
+        "high",
+    )
+    assert row["paths"] == [rf"{WS}\r\a.py"]
+
+
+def test_edits_are_redacted_and_marked(run):
+    async def scenario():
+        kid, _ = await _save(title="Notes", body="clean")
+        await tools.kb_update(kid, body="password=Sup3rS3cretValue")
+        return await tools.kb_get(kid)
+
+    row = run(scenario)
+    assert "Sup3rS3cretValue" not in row["body"]
+    assert row["source"].endswith("+edited") and row["auto_captured"] is False
+
+
+def test_replayed_tool_event_does_not_overwrite_newer_knowledge(run):
+    async def scenario():
+        event = {
+            "sessionId": "s9",
+            "cwd": WS,
+            "timestamp": 1_700_000_000_000,
+            "toolName": "task_complete",
+            "toolArgs": {"summary": "Did the thing"},
+            "toolResult": {"textResultForLlm": "ok"},
+        }
+        async with (await db.pool()).connection() as conn:
+            await ingest(conn, "postToolUse", event)
+            row = await (await conn.execute("SELECT id FROM knowledge")).fetchone()
+        await tools.kb_update(row["id"], body="Corrected by a person")
+        async with (await db.pool()).connection() as conn:
+            await ingest(conn, "postToolUse", event)  # replay
+            events = (await (await conn.execute("SELECT count(*) AS n FROM tool_events")).fetchone())["n"]
+        return events, await tools.kb_get(row["id"])
+
+    events, row = run(scenario)
+    assert events == 1 and row["body"] == "Corrected by a person"
+
+
+def test_protect_skips_edited_entries(run):
+    async def scenario():
+        kid, _ = await _save(title="Checkpoint", body="v1", kind="session_checkpoint", source="backfill")
+        await tools.kb_update(kid, body="edited")
+        return await _save(title="Checkpoint", body="v2", kind="session_checkpoint", source="backfill", protect=True)
+
+    assert run(scenario) == (None, "skipped")
+
+
+def test_short_and_unicode_queries_find_entries(run):
+    async def scenario():
+        await _save(title="Über Straße routing", body="x")
+        await _save(title="Q", body="single letter topic q")
+        return await tools.kb_search("straße"), await tools.kb_search("q")
+
+    uni, short = run(scenario)
+    assert [k["title"] for k in uni["knowledge"]] == ["Über Straße routing"]
+    assert short["knowledge"]
+
+
+def test_kb_file_is_case_insensitive_and_exact(run):
+    async def scenario():
+        await _save(title="One file", body="x", paths=[rf"{WS}\Agent\Src\A.py"])
+        return await tools.kb_file(rf"{WS.lower()}\agent\src\a.py"), await tools.kb_file(rf"{WS}\agent")
+
+    exact, folder = run(scenario)
+    assert len(exact["knowledge"]) == 1 and len(folder["knowledge"]) == 1
+
+
+def test_reader_password_is_stable_across_processes(run, monkeypatch):
+    async def scenario():
+        async with (await db.pool()).connection() as conn:
+            first = db._reader_dsn
+            await db.setup_reader(conn)
+            return first == db._reader_dsn
+
+    assert run(scenario)

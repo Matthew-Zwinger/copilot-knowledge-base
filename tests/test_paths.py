@@ -49,3 +49,15 @@ def test_majority_repo_and_file_state(tmp_path):
     assert file_state(str(alpha / "gone.py")) == ("missing", None)
     assert file_state(str(alpha)) == ("dir", None)
     assert file_state("relative/x.py") == ("unmapped", None)
+
+
+def test_dotdot_cannot_escape_the_mount():
+    m = [("C:\\Users\\me\\Workspace", "/host/ws")]
+    assert to_mount(r"C:\Users\me\Workspace\..\..\other", m) is None
+    assert to_mount(r"C:\Users\me\Workspace\a\..\b", m).as_posix().endswith("/host/ws/b")
+
+
+def test_unc_and_drive_root_mappings():
+    m = [("C:\\", "/host/c"), (r"\\srv\share", "/host/u")]
+    assert to_mount(r"C:\Users\x", m).as_posix().endswith("/host/c/Users/x")
+    assert to_mount(r"\\srv\share\f.txt", m).as_posix().endswith("/host/u/f.txt")

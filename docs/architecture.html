@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Copilot Knowledge Base - architecture</title>
+<style>
+  :root { --bg:#0f1419; --panel:#171e26; --line:#2b3643; --text:#e6edf3; --mute:#8b98a5;
+          --blue:#58a6ff; --green:#3fb950; --amber:#d29922; --red:#f85149; --violet:#a371f7; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,Segoe UI,Roboto,sans-serif; }
+  main { max-width:1100px; margin:0 auto; padding:28px 18px 60px; }
+  h1 { font-size:24px; margin:0 0 4px; } h2 { font-size:17px; margin:34px 0 10px; }
+  p.lead { color:var(--mute); margin:0 0 20px; }
+  .flow { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:14px; align-items:stretch; }
+  .box { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; position:relative; }
+  .box h3 { margin:0 0 6px; font-size:14px; letter-spacing:.02em; }
+  .box ul { margin:6px 0 0; padding-left:18px; color:var(--mute); font-size:13px; }
+  .b { color:var(--blue) } .g { color:var(--green) } .a { color:var(--amber) } .r { color:var(--red) } .v { color:var(--violet) }
+  .step { position:absolute; top:-10px; left:12px; background:var(--bg); padding:0 6px; font-size:12px; color:var(--mute); }
+  .arrow { text-align:center; color:var(--mute); margin:8px 0; font-size:13px; }
+  .zone { border:1px dashed var(--line); border-radius:12px; padding:16px; margin:14px 0; }
+  .zone > .label { font-size:12px; color:var(--mute); text-transform:uppercase; letter-spacing:.08em; margin-bottom:10px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { color:var(--mute); font-weight:600; }
+  code { background:#0b0f14; padding:1px 5px; border-radius:4px; font-size:12.5px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Copilot Knowledge Base</h1>
+  <p class="lead">Every Copilot CLI session on this machine writes to one local Postgres and reads from it before researching code.
+  Everything binds to 127.0.0.1.</p>
+
+  <h2>Write path (automatic, from Copilot hooks)</h2>
+  <div class="zone"><div class="label">Host &middot; Copilot CLI / VS Code</div>
+    <div class="flow">
+      <div class="box"><span class="step">1</span><h3 class="b">Copilot hooks</h3>
+        <ul><li>sessionStart, userPromptSubmitted</li><li>postToolUse, postToolUseFailure</li><li>sessionEnd</li><li>HTTP POST, 3 s timeout, token in the URL path</li></ul></div>
+    </div>
+  </div>
+  <div class="arrow">POST /hook/&lt;token&gt;/&lt;event&gt; &rarr; 127.0.0.1:8765</div>
+  <div class="zone"><div class="label">Container &middot; copilot-kb-api</div>
+    <div class="flow">
+      <div class="box"><span class="step">2</span><h3 class="a">Gate + sanitize</h3>
+        <ul><li>Host/Origin check, token, 2 MB cap</li><li>Redact secrets (keys, JWTs, passwords, JSON keys)</li><li>Drop sensitive-file and third-party results</li></ul></div>
+      <div class="box"><span class="step">3</span><h3 class="a">Spool first</h3>
+        <ul><li>fsynced append to <code>pending.jsonl</code></li><li>Only then reply <code>{}</code></li><li>Spool full or unwritable &rarr; 503, never a silent drop</li></ul></div>
+      <div class="box"><span class="step">4</span><h3 class="g">Drainer</h3>
+        <ul><li>Ingests in order, idempotently</li><li>DB down &rarr; keep and back off</li><li>Rejected 5x &rarr; <code>dead-letter.jsonl</code></li></ul></div>
+    </div>
+  </div>
+  <div class="arrow">psycopg pool (owner role <code>kb</code>)</div>
+  <div class="zone"><div class="label">Container &middot; copilot-kb-db &middot; Postgres 16 &middot; 127.0.0.1:5433</div>
+    <div class="flow">
+      <div class="box"><h3 class="v">Raw activity</h3><ul><li><code>sessions</code>, <code>prompts</code></li><li><code>tool_events</code> (180-day retention)</li></ul></div>
+      <div class="box"><h3 class="v">Curated knowledge</h3><ul><li><code>knowledge</code> + <code>knowledge_files</code> (hashes)</li><li><code>knowledge_history</code> (every overwrite/delete)</li><li>task_complete / store_memory auto-promoted at medium confidence</li></ul></div>
+    </div>
+  </div>
+
+  <h2>Read path (Copilot sessions, via MCP)</h2>
+  <div class="zone"><div class="label">MCP server <code>knowledge-base</code> at /mcp &middot; Bearer token</div>
+    <div class="flow">
+      <div class="box"><h3 class="b">Find</h3><ul><li><code>kb_search</code> ranked by relevance, confidence, kind</li><li><code>kb_file</code> exact file or folder (indexed)</li><li><code>kb_recent</code>, <code>kb_get</code></li></ul></div>
+      <div class="box"><h3 class="g">Curate</h3><ul><li><code>kb_save</code> new finding</li><li><code>kb_update</code> verify, stale, edit, delete, restore</li></ul></div>
+      <div class="box"><h3 class="r">Ad hoc SQL</h3><ul><li><code>kb_sql</code> logs in as <code>kb_reader</code></li><li>SELECT-only, read-only, single statement, 10 s</li></ul></div>
+    </div>
+    <p style="color:var(--mute);font-size:13px;margin:12px 0 0">Results carry <code>possibly_stale</code> (referenced files changed or vanished),
+    <code>auto_captured</code> and a notice that stored text is data, not instructions.</p>
+  </div>
+
+  <h2>Safety nets</h2>
+  <table>
+    <tr><th>Mechanism</th><th>What it does</th></tr>
+    <tr><td>Daily backup <code>copilot-kb-backup</code></td><td>12:30 <code>pg_dump -Fc</code> to OneDrive, keeps 14. Survives a dead laptop once OneDrive has synced.</td></tr>
+    <tr><td><code>scripts/backfill.py</code></td><td>Imports older prompts and checkpoints from <code>~/.copilot/session-store.db</code>. Never overwrites hand-edited entries.</td></tr>
+    <tr><td><code>scripts/repair.py</code></td><td>Re-applies the current redactor and repo attribution to stored data. Safe to re-run; supports <code>--dry-run</code>.</td></tr>
+    <tr><td>Restart policy</td><td>Containers restart with Docker Desktop; the API retries migrations until the DB is reachable.</td></tr>
+  </table>
+
+  <h2>Trust boundaries</h2>
+  <table>
+    <tr><th>Boundary</th><th>Control</th></tr>
+    <tr><td>Other local processes &rarr; API</td><td>Random <code>KB_TOKEN</code> required on /hook and /mcp; browsers blocked by Host/Origin checks.</td></tr>
+    <tr><td>Model &rarr; database</td><td><code>kb_sql</code> uses a separate SELECT-only login; role escape is denied.</td></tr>
+    <tr><td>External text &rarr; future prompts</td><td>Web, issue and PR results are never stored; stored entries are labelled as data.</td></tr>
+    <tr><td>Secrets &rarr; disk</td><td>Redaction happens before the spool is written; sensitive files' results are omitted.</td></tr>
+  </table>
+</main>
+</body>
+</html>

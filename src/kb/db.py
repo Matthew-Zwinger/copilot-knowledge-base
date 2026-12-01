@@ -1,6 +1,7 @@
 import asyncio
+import hashlib
+import hmac
 import logging
-import secrets
 from importlib import resources
 
 from psycopg import AsyncConnection, sql
@@ -36,9 +37,9 @@ async def pool() -> AsyncConnectionPool:
 
 
 async def setup_reader(conn: AsyncConnection) -> None:
-    """Give kb_reader a fresh random password (known only to this process) so kb_sql can log in as it."""
+    """Give kb_reader a password derived from the DSN, so concurrent API processes agree on it."""
     global _reader_dsn
-    password = secrets.token_urlsafe(32)
+    password = hmac.new(settings.database_url.encode(), b"kb_reader", hashlib.sha256).hexdigest()
     await conn.execute(
         sql.SQL("ALTER ROLE kb_reader WITH LOGIN PASSWORD {} CONNECTION LIMIT 4").format(sql.Literal(password))
     )
